@@ -53,6 +53,11 @@ public class BrowseActivity extends Activity {
     private List<FileItem> items = new ArrayList<>();
     private ItemAdapter adapter;
     private int loadRequestId = 0; // 用于丢弃过期目录加载结果，避免快速切换时乱序
+    /**
+     * 每个目录上次停留的行号。进子目录时记下父目录的选中行，返回时恢复，
+     * 否则 listView.setSelection(0) 会把列表拉回顶部（v1.50 修复）。
+     */
+    private final java.util.HashMap<String, int[]> posMemo = new java.util.HashMap<>();
     private TextView sortView;
     private TextView searchView;
     private boolean searching = false;
@@ -136,7 +141,7 @@ public class BrowseActivity extends Activity {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
                 FileItem item = items.get(position);
-                BrowseActivity.this.onItemClick(item);
+                BrowseActivity.this.onItemClick(item, position);
             }
         });
 
@@ -152,8 +157,11 @@ public class BrowseActivity extends Activity {
         loadDir(currentPath);
     }
 
-    private void onItemClick(FileItem item) {
+    private void onItemClick(FileItem item, int position) {
         if (item.isDirectory) {
+            // 记住当前目录停在哪个文件夹上、第几行、离列表顶部多少像素，
+            // 返回时原样还原（搜索结果的行号不算，那是另一个列表）
+            if (!searching) rememberRow(position);
             // item.path 已经是服务端返回的正确相对路径，直接用，避免手动拼接出错
             loadDir(item.path);
         } else if (isVideo(item.name)) {
@@ -392,6 +400,64 @@ public class BrowseActivity extends Activity {
         return path;
     }
 
+    private static String dirKey(String path) {
+        return path == null ? "" : path;
+    }
+
+    /** 记录当前目录里被点中的行，以及这一行相对列表上边框的偏移（= 原画面的滚动位置） */
+    private void rememberRow(int position) {
+        int off = 0;
+        try {
+            int first = listView.getFirstVisiblePosition();
+            View row = listView.getChildAt(position - first);
+            // getTop() 含列表自身的 paddingTop（12dp），setSelectionFromTop 的 y 不含，要减掉
+            if (row != null) off = row.getTop() - listView.getPaddingTop();
+        } catch (Throwable ignored) {
+        }
+        posMemo.put(dirKey(currentPath), new int[]{position, off});
+    }
+
+    /**
+     * 列表数据换过之后还原滚动位置。
+     * 只用 setSelection(pos) 会把这一行顶到最上面，画面还是会"跳"；
+     * 用 setSelectionFromTop(pos, 原来的 y) 能把返回后的画面还原成离开前一模一样。
+     * 数据刚 notifyDataSetChanged() 时 setSelection 偶尔会被随后的 layout 覆盖，所以再 post 一次纠正。
+     */
+    private void restoreSelection(String path) {
+        final int[] saved = posMemo.get(dirKey(path));
+        final int pos;
+        final int off;
+        if (saved == null) {
+            pos = 0;
+            off = 0;
+        } else {
+            pos = saved[0];
+            off = saved[1];
+        }
+        applySelection(pos, off);
+        listView.post(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || items.isEmpty()) return;
+                applySelection(pos, off);
+                listView.requestFocus();
+            }
+        });
+    }
+
+    private void applySelection(int pos, int off) {
+        int p = pos;
+        if (p >= items.size()) p = items.size() - 1;
+        if (p < 0) p = 0;
+        int y = off;
+        if (y < 0) y = 0;
+        try {
+            listView.setSelectionFromTop(p, y);
+        } catch (Throwable t) {
+            listView.setSelection(p);
+        }
+    }
+
     private void loadDir(final String path) {
         currentPath = path;
         pathView.setText(displayPath(path));
@@ -412,8 +478,9 @@ public class BrowseActivity extends Activity {
                             if (requestId != loadRequestId || isFinishing()) return;
                             items = result;
                             adapter.notifyDataSetChanged();
-                            // 换目录后选中态回到第一行，避免停在上一层的第二个条目
-                            listView.setSelection(0);
+                            // 换目录后恢复该目录上次停留的行（新目录则第一行），
+                            // 以前固定 setSelection(0)，返回上级会直接跳回顶部
+                            restoreSelection(path);
                             if (result.isEmpty()) {
                                 emptyView.setText(R.string.empty_dir);
                                 emptyView.setVisibility(View.VISIBLE);

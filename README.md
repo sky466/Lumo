@@ -54,11 +54,14 @@ SMB 共享，插 U 盘直接放，五种播放引擎按机器能力自动挑选�
 - **扫描局域网**：自动找同网段开 445 端口的机器，点一下就把 IP 填进地址框
 - 连接过程分阶段显示（连接端口 → 协商 → 认证 → 挂载共享），30 秒封顶，
   失败时直接说清卡在哪一步
+- **手机后端**：电视开 8426 端口（设置 → 网络 → 手机后端 有二维码），手机浏览器打开即可
+  推链接播放（smb://、http(s)://、本地路径）、上传 APK 安装、实时看日志；
+  常驻 + 开机自启，无鉴权局域网自用，不要映射到公网
 
 **播放**
 
-- 5 种引擎：ijkplayer 硬解 / ijkplayer 软解 / ijkplayer 软解 RGB32 / 系统解码 + SurfaceView /
-  系统解码 + VideoView（4K 老电视默认，最省）
+- 5 种引擎：ijkplayer 硬解 / ijkplayer 软解 / 系统解码 / 系统解码 + VideoView（4K 老电视默认，最省）/
+  ijkplayer 软解 RGB32
 - 引擎出错自动往下一个降级，崩溃后重启也会自动换引擎（自愈）
 - 设置里能直接看到**本机解码能力自检**（H.264 / H.265 有没有硬解、最大分辨率）
 - 片头 / 片尾一键跳过（同一个面板里设置）
@@ -80,12 +83,12 @@ SMB 共享，插 U 盘直接放，五种播放引擎按机器能力自动挑选�
 
 | 项目 | 要求 |
 |---|---|
-| 系统 | Android 4.3 (API 18) 及以上，minSdk 17 |
+| 系统 | Android 4.3 (API 18) 及以上，minSdk 18 |
 | CPU | ARM 32 位（armeabi-v7a） |
 | 分辨率 | 1280×720 起，TV 布局在 `w720dp` 生效 |
 | 实测 | 乐视 X50 Air（Android 4.3）、Android 5.0 / 7 / 9 手机模拟器 |
 
-> 打包只带 `armeabi-v7a`，APK 2MB。想在 arm64 设备上调试，把 `app/build.gradle`
+> 打包只带 `armeabi-v7a`，APK 体积以 Release 实际文件为准。想在 arm64 设备上调试，把 `app/build.gradle`
 > 里的 `abiFilters` 改成 `arm64-v8a`（此时 ijkplayer 不可用，其它引擎正常）。
 
 ---
@@ -94,9 +97,12 @@ SMB 共享，插 U 盘直接放，五种播放引擎按机器能力自动挑选�
 
 1. 到 [Releases](../../releases) 下载最新 `Lumo-vX.XX.apk`；
 2. 拷到 U 盘插电视，用电视的文件管理器点开安装；
-3. 或 `adb install -r Lumo-v1.33.apk`。
+3. 或 `adb install -r Lumo-v1.52.apk`。
 
 首次打开只会看到「＋」号：点它添加服务器。
+
+> 说明：局域网自用场景下 SMB/WebDAV 常是 http 明文，应用放行了 cleartext 流量
+> （`usesCleartextTraffic=true`）；在不可信网络里请优先填 https 地址。
 
 ### 连 Mac（macOS 13 及以上）
 
@@ -160,7 +166,7 @@ Lumo/
 │   ├── java/com/letvcast/player/
 │   │   ├── MainActivity.java        主界面：服务器卡片、U 盘、设置与诊断
 │   │   ├── BrowseActivity.java      文件浏览（SMB / WebDAV / 本地 三种模式）
-│   │   ├── PlayerActivity.java      播放器：7 引擎、手势、HUD、字幕、片头片尾
+│   │   ├── PlayerActivity.java      播放器：5 引擎、手势、HUD、字幕、片头片尾
 │   │   ├── Smb2Client.java          ★ 自研 SMB2/SMB3 客户端（NTLMv2 + 报文签名）
 │   │   ├── SmbClient.java           SMB 门面：SMB2 优先，必要时退回 SMB1
 │   │   ├── SmbStreamProxy.java      把 SMB 文件桥接成本地 HTTP（支持 Range）
@@ -216,7 +222,7 @@ SMB 走的是本地 HTTP 代理 + Range 请求，拖动就是一次 seek，局�
 无线 2.4G 大码率片子会慢半拍，属正常。
 
 **Q：主题在哪切？**
-顶栏最右边：深色时显示月亮、浅色时显示太阳，点一下立刻切换并记住。
+顶栏 LUMO 品牌名后面：深色时显示月亮、浅色时显示太阳，点一下立刻切换并记住。
 
 **Q：为什么没有海报墙 / 刮削？**
 刻意不做。老电视 CPU 弱，扫库会卡；这个项目的定位是「打开就能放」。

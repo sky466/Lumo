@@ -19,12 +19,16 @@ public final class CrashCatcher {
         if (inited) return;
         try {
             System.loadLibrary("crashcatch");
-            nativeInit(logPath);
-            inited = true;
+            // 只有 native 真正装好才置 inited，失败下次可重试
+            if (nativeInit(logPath) == 1) {
+                inited = true;
+            } else {
+                LogBus.mark("CRASH", "native 崩溃捕获初始化失败，下次重试");
+            }
         } catch (Throwable t) {
             LogBus.mark("CRASH", "native 崩溃捕获不可用: " + t);
         }
     }
 
-    private static native void nativeInit(String logPath);
+    private static native int nativeInit(String logPath);
 }

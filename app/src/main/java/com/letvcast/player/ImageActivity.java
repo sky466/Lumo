@@ -49,6 +49,14 @@ public class ImageActivity extends Activity {
     private String curName;
     private int viewMode = 0;      // 0=原始大小 1=适应屏幕 2=2倍
     private Bitmap currentBitmap;
+    /** 单线程加载 + 代际号：连按翻页时旧图不覆盖新图，也不并发下载多张 */
+    private final java.util.concurrent.ExecutorService loadPool =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicInteger loadGen =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile boolean destroyed = false;
+    private long lastStepAt = 0;
+    private int applyViewRetries = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -72,7 +80,7 @@ public class ImageActivity extends Activity {
 
         titleView.setText(name != null ? name : "正在加载图片…");
         titleView.setVisibility(View.VISIBLE);
-        LogBus.mark("IMG", "start mode=" + fMode + " path=" + path);
+        LogBus.mark("IMG", "start mode=" + fMode);
 
         scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
@@ -141,6 +149,13 @@ public class ImageActivity extends Activity {
                     case MotionEvent.ACTION_POINTER_UP:
                         touchMode = 0;
                         break;
+                    case MotionEvent.ACTION_CANCEL:
+                        // 系统取消手势（来电/弹窗）：还原拖动前位置，不停在半途
+                        touchMode = 0;
+                        matrix.set(savedMatrix);
+                        clampMatrix();
+                        imageView.setImageMatrix(matrix);
+                        break;
                 }
                 return true;
             }
@@ -151,39 +166,49 @@ public class ImageActivity extends Activity {
         loadCurrent();
     }
 
-    /** 加载当前 curPath 指向的图片（翻页时复用） */
+    /** 加载当前 curPath 指向的图片（翻页时复用）；代际校验防旧图覆盖新图 */
     private void loadCurrent() {
-        titleView.setText(curName == null ? "正在加载图片…" : curName + "  (" + (imageIndex + 1) + "/"
-                + (imageList == null ? 1 : imageList.length) + ")");
+        final int gen = loadGen.incrementAndGet();
+        final String path = curPath;
+        final String name = curName;
+        final int index = imageIndex;
+        final int count = imageList == null ? 1 : imageList.length;
+        titleView.setText(name == null ? "正在加载图片…" : name + "  (" + (index + 1) + "/" + count + ")");
         titleView.setVisibility(View.VISIBLE);
-        LogBus.mark("IMG", "load mode=" + transferMode + " path=" + curPath);
+        LogBus.mark("IMG", "load mode=" + transferMode);
         final int fMode = transferMode;
         final String host = getIntent().getStringExtra("host");
         final String share = getIntent().getStringExtra("share");
         final String user = getIntent().getStringExtra("user");
         final String pass = getIntent().getStringExtra("pass");
-        new Thread(new Runnable() {
+        loadPool.execute(new Runnable() {
             @Override
             public void run() {
+                if (gen != loadGen.get()) return;   // 已被更新的翻页取代，不下载
                 try {
-                    final Bitmap bmp = loadImage(fMode, host, share, curPath, user, pass);
+                    final Bitmap bmp = loadImage(fMode, host, share, path, user, pass);
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            if (isFinishing()) return;
+                            if (destroyed || isFinishing() || gen != loadGen.get()) {
+                                if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+                                return;
+                            }
                             if (bmp != null) {
+                                Bitmap old = currentBitmap;
                                 currentBitmap = bmp;
                                 imageView.setImageBitmap(bmp);
+                                if (old != null && old != bmp && !old.isRecycled()) old.recycle();
                                 viewMode = 1;   // 默认适应屏幕（电视上最舒服）
+                                applyViewRetries = 0;
                                 applyViewMode();
                                 imageView.post(new Runnable() {
                                     @Override
                                     public void run() {
-                                        applyViewMode();
+                                        if (gen == loadGen.get()) applyViewMode();
                                     }
                                 });
-                                titleView.setText(curName + "  (" + (imageIndex + 1) + "/"
-                                        + (imageList == null ? 1 : imageList.length) + ")"
+                                titleView.setText(name + "  (" + (index + 1) + "/" + count + ")"
                                         + "   确定键=缩放  左右键=翻页");
                                 LogBus.mark("IMG", "shown " + bmp.getWidth() + "x" + bmp.getHeight());
                             } else {
@@ -198,13 +223,24 @@ public class ImageActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            if (isFinishing()) return;
+                            if (destroyed || isFinishing() || gen != loadGen.get()) return;
                             titleView.setText("图片加载失败：" + (msg == null ? e.getClass().getSimpleName() : msg));
                         }
                     });
                 }
             }
-        }).start();
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        loadGen.incrementAndGet();
+        loadPool.shutdownNow();
+        if (imageView != null) imageView.setImageBitmap(null);
+        if (currentBitmap != null && !currentBitmap.isRecycled()) currentBitmap.recycle();
+        currentBitmap = null;
+        super.onDestroy();
     }
 
     /** 0=原始 1=适应屏幕 2=2倍；用矩阵把图居中 */
@@ -243,15 +279,19 @@ public class ImageActivity extends Activity {
         float vw = imageView.getWidth();
         float vh = imageView.getHeight();
         if (vw <= 0 || vh <= 0) {
-            // 布局还没完成，等下一帧再算，否则会把图平移到屏幕外（表现为黑屏）
-            imageView.post(new Runnable() {
-                @Override
-                public void run() {
-                    applyViewMode();
-                }
-            });
+            // 布局还没完成，等下一帧再算，否则会把图平移到屏幕外（表现为黑屏）；
+            // 重试封顶，布局一直为 0 时不在主线程空转
+            if (applyViewRetries++ < 30) {
+                imageView.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyViewMode();
+                    }
+                });
+            }
             return;
         }
+        applyViewRetries = 0;
         float bw = currentBitmap.getWidth();
         float bh = currentBitmap.getHeight();
         float scale;
@@ -275,6 +315,9 @@ public class ImageActivity extends Activity {
 
     private void stepImage(int delta) {
         if (imageList == null || imageList.length == 0) return;
+        long now = System.currentTimeMillis();
+        if (now - lastStepAt < 120) return;   // 防抖：长按重复触发不连跳
+        lastStepAt = now;
         int next = imageIndex + delta;
         if (next < 0 || next >= imageList.length) {
             Toast.makeText(this, next < 0 ? "已经是第一张" : "已经是最后一张", Toast.LENGTH_SHORT).show();
@@ -304,10 +347,12 @@ public class ImageActivity extends Activity {
                 return true;
             case android.view.KeyEvent.KEYCODE_DPAD_UP:
                 matrix.postTranslate(0, imageView.getHeight() * 0.12f);
+                clampMatrix();
                 imageView.setImageMatrix(matrix);
                 return true;
             case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
                 matrix.postTranslate(0, -imageView.getHeight() * 0.12f);
+                clampMatrix();
                 imageView.setImageMatrix(matrix);
                 return true;
             default:
@@ -324,11 +369,15 @@ public class ImageActivity extends Activity {
             // SMB：一次性读入内存（流不支持 mark/reset，decodeStream 会读不完整，
             // 统一 readAll 成 byte[] 最可靠）
             SmbClient client = new SmbClient(host, share, user, pass);
-            java.io.InputStream in = client.getInputStream(path);
+            java.io.InputStream in = null;
             try {
+                in = client.getInputStream(path);
                 data = readAll(in);
             } finally {
-                try { in.close(); } catch (Exception ignored) {}
+                if (in != null) {
+                    try { in.close(); } catch (Exception ignored) {}
+                }
+                try { client.close(); } catch (Throwable ignored) {}
             }
         } else {
             // WebDAV：下载到内存
@@ -395,10 +444,14 @@ public class ImageActivity extends Activity {
     }
 
     private static byte[] readAll(InputStream is) throws Exception {
+        if (is == null) throw new Exception("读取失败：无数据流");
         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
+        long total = 0;
         while ((n = is.read(buf)) != -1) {
+            total += n;
+            if (total > 32L * 1024 * 1024) throw new Exception("图片过大（>32MB）");
             bos.write(buf, 0, n);
         }
         return bos.toByteArray();

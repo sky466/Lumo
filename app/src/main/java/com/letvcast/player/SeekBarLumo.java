@@ -73,7 +73,10 @@ public class SeekBarLumo extends SeekBar {
             setProgressDrawable(null);
         } catch (Throwable ignored) {
         }
-        setPadding((int) dp(10f), getPaddingTop(), (int) dp(10f), getPaddingBottom());
+        // 不覆盖 XML 里写的 padding；只有完全没设时才给默认左右边距
+        if (getPaddingLeft() == 0 && getPaddingRight() == 0) {
+            setPadding((int) dp(10f), getPaddingTop(), (int) dp(10f), getPaddingBottom());
+        }
     }
 
     private float dp(float v) {
@@ -112,7 +115,8 @@ public class SeekBarLumo extends SeekBar {
             rect.set(left, cy - r, Math.min(fillRight, right), cy + r);
             canvas.drawRoundRect(rect, r, r, fillPaint);
         }
-        canvas.drawCircle(cx, cy, dp(7f), dotPaint);
+        float dotR = Math.min(dp(7f), h / 2f);
+        canvas.drawCircle(cx, cy, dotR, dotPaint);
         if (isFocused()) {
             float pad = dp(2f);
             rect.set(left - pad, cy - r - pad, right + pad, cy + r + pad);

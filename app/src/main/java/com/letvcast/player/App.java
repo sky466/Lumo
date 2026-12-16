@@ -28,11 +28,16 @@ public class App extends Application {
     public void onCreate() {
         super.onCreate();
         LogBus.init(this);
-        ThumbCache.init(this);
+        try {
+            NetUtil.init(this);
+        } catch (Throwable ignored) {
+        }
         CrashCatcher.init(LogBus.getSessionFile() == null
                 ? null : LogBus.getSessionFile().getAbsolutePath());
         installCrashHandler();
         checkPreviousPlaybackCrash();
+        // 手机后端（推链接/装应用/日志），常驻服务 + 开机自启
+        BackendService.start(this);
         // SMB 协议偏好（默认自动：先 SMB2/3，老设备退回 SMB1）
         try {
             SmbClient.protocolPreference = Config.getSmbProtocol(this);
@@ -54,19 +59,30 @@ public class App extends Application {
                 Config.setEngineSchema(this, Config.ENGINE_SCHEMA);
             }
 
-            if (!Config.isInPlayback(this)) return;
+            if (!Config.isInPlayback(this)) {
+                Config.setPlaybackAbnormal(this, false);
+                LogBus.consumePreviousCrash();
+                return;
+            }
 
-            // 只有「上次真的崩了」才轮换引擎。
+            // 只有「上次真的崩了」（本次新记录）或播放中后台线程异常才降级引擎。
             // 仅仅被系统杀进程/强制停止不该影响引擎选择（否则会莫名退到软解，越用越卡）。
-            boolean crashed = LogBus.previousSessionHadCrash();
+            boolean crashed = LogBus.consumePreviousCrash();
+            boolean abnormal = Config.isPlaybackAbnormal(this);
             Config.setInPlayback(this, false);
-            if (!crashed) {
+            Config.setPlaybackAbnormal(this, false);
+            if (!crashed && !abnormal) {
                 LogBus.mark("APP", "previous playback ended abnormally but no crash record, keep engine "
                         + Config.getEngine(this));
                 return;
             }
             int cur = Config.getEngine(this);
-            int next = (cur + 1) % Config.ENGINE_COUNT;
+            int next = Config.nextEngine(cur);
+            if (next < 0) {
+                LogBus.mark("APP", "previous playback crashed but no more compatible engine, keep "
+                        + cur);
+                return;
+            }
             Config.setEngine(this, next);
             engineAutoSwitched = true;
             engineSwitchMessage = "上次播放崩溃，已自动切换引擎：\n"
@@ -98,6 +114,13 @@ public class App extends Application {
                 boolean isMainThread = Looper.getMainLooper() != null
                         && Looper.getMainLooper().getThread() == thread;
                 if (!isMainThread) {
+                    // 播放中后台线程挂了：记标志，下次启动自愈降级（简单版）
+                    try {
+                        if (Config.isInPlayback(App.this)) {
+                            Config.setPlaybackAbnormal(App.this, true);
+                        }
+                    } catch (Throwable ignored) {
+                    }
                     LogBus.mark("FATAL", "后台线程异常已隔离，进程继续运行");
                     return;
                 }
@@ -124,6 +147,7 @@ public class App extends Application {
             fos.write((head + "thread=" + thread.getName() + "\n" + stack).getBytes("UTF-8"));
             fos.flush();
             fos.getFD().sync();
+            LogBus.trimCrashLog();
         } catch (Throwable ignored) {
         } finally {
             if (fos != null) {

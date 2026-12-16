@@ -39,10 +39,13 @@ ls -lh app/build/outputs/apk/release/app-release.apk
 ```
 
 `app/build.gradle` 会在 `keystore.properties` 存在时自动签名；不存在时
-只产出未签名包（CI 里够用）。
+release 构建默认失败（防误发未签名包），CI 显式带 `-PallowUnsignedRelease`
+才产出未签名包。debug 包用独立调试签名，不复用 release 密钥。
 
 ## 手动签名（不配 keystore.properties 时）
 
+先带 `-PallowUnsignedRelease` 产未签名包：
+`./gradlew assembleRelease -PallowUnsignedRelease`。
 Android 4.3 的设备对 v2/v3 签名不敏感，用 v1+v2 全开最稳：
 
 ```bash
@@ -50,10 +53,11 @@ BT=$HOME/Library/Android/sdk/build-tools/34.0.0
 
 $BT/zipalign -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
 $BT/apksigner sign \
+    --v1-signing-enabled true --v2-signing-enabled true \
     --ks letvcast.keystore --ks-key-alias letvcast \
     --ks-pass pass:你的密码 --key-pass pass:你的密码 \
-    --out Lumo-v1.33.apk aligned.apk
-$BT/apksigner verify --print-certs Lumo-v1.33.apk
+    --out Lumo-v1.51.apk aligned.apk
+$BT/apksigner verify --print-certs Lumo-v1.51.apk
 ```
 
 > 4KB 对齐（`-p 4`）对老设备有用：某些固件的 `mmap` 只认 4K 对齐，
@@ -63,7 +67,7 @@ $BT/apksigner verify --print-certs Lumo-v1.33.apk
 
 ```bash
 adb connect 192.168.1.20:5555      # 电视开了 adb 调试
-adb install -r Lumo-v1.33.apk
+adb install -r Lumo-v1.51.apk
 adb shell am start -n com.letvcast.player/.MainActivity
 
 # 看日志（不用连 adb 的话，设置 → 诊断 里也能看）
@@ -79,7 +83,20 @@ ijk 系引擎会报 `UnsatisfiedLinkError`，把引擎切到「系统解码」�
 ## 崩溃日志在哪
 
 - Java 崩溃：应用私有目录 `files/crash.log`
-- native 信号（SIGSEGV/SIGBUS…）：`files/native_crash.log`，由 `cpp/crashcatch.c` 写入
+- native 信号（SIGSEGV/SIGBUS…）：写进 `files/session.log` 的 `[CRASH]` 行，由 `cpp/crashcatch.c` 写入
 - 每次运行的行为日志：`files/session.log`
 
 电视上不方便取文件时：设置 → 诊断，整段内容可直接截图或复制。
+
+## 重编 libcrashcatch.so
+
+源码 `app/src/main/cpp/crashcatch.c`（本项目自研），仓库里是预编译的
+armeabi-v7a .so。用 NDK 的 clang 重编：
+
+```bash
+NDK=$HOME/Library/Android/sdk/ndk/<版本>
+$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi18-clang \
+    -shared -fPIC -O2 \
+    -o app/src/main/jniLibs/armeabi-v7a/libcrashcatch.so \
+    app/src/main/cpp/crashcatch.c
+```

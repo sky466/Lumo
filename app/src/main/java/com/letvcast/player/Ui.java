@@ -28,6 +28,18 @@ public final class Ui {
         return (int) (v * c.getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    /** 对话框宽度：按比例算，但钳制在 280dp~760dp 且不超出屏幕（窄屏菜单不至于挤成一条） */
+    static int dialogWidth(Activity a, double widthRatio) {
+        DisplayMetrics dm = a.getResources().getDisplayMetrics();
+        int width = (int) (dm.widthPixels * widthRatio);
+        int min = dp(a, 280);
+        int max = Math.min(dp(a, 760), dm.widthPixels - dp(a, 32));
+        if (max < min) max = Math.max(dp(a, 200), dm.widthPixels - dp(a, 16));
+        if (width < min) width = min;
+        if (width > max) width = max;
+        return width;
+    }
+
     /** 包一层深色圆角对话框；widthRatio 是占屏宽比例 */
     public static Dialog dialog(Activity a, View content, double widthRatio) {
         Dialog d = new Dialog(a);
@@ -36,9 +48,7 @@ public final class Ui {
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            DisplayMetrics dm = a.getResources().getDisplayMetrics();
-            int width = (int) (dm.widthPixels * widthRatio);
-            w.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+            w.setLayout(dialogWidth(a, widthRatio), WindowManager.LayoutParams.WRAP_CONTENT);
         }
         d.setCanceledOnTouchOutside(true);
         return d;
@@ -60,7 +70,7 @@ public final class Ui {
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             DisplayMetrics dm = a.getResources().getDisplayMetrics();
-            w.setLayout((int) (dm.widthPixels * widthRatio), (int) (dm.heightPixels * heightRatio));
+            w.setLayout(dialogWidth(a, widthRatio), (int) (dm.heightPixels * heightRatio));
         }
         d.setCanceledOnTouchOutside(true);
         return d;
@@ -70,8 +80,7 @@ public final class Ui {
     public static void relayout(Activity a, Dialog d, double widthRatio) {
         Window w = d.getWindow();
         if (w == null) return;
-        DisplayMetrics dm = a.getResources().getDisplayMetrics();
-        w.setLayout((int) (dm.widthPixels * widthRatio), WindowManager.LayoutParams.WRAP_CONTENT);
+        w.setLayout(dialogWidth(a, widthRatio), WindowManager.LayoutParams.WRAP_CONTENT);
     }
 
     public static LinearLayout column(Context c) {
@@ -269,10 +278,9 @@ public final class Ui {
                         fired = false;
                         x.removeCallbacks(fire);
                         x.postDelayed(fire, HOLD_MS);
-                    } else if (!fired) {
-                        // 兜底：有些遥控器/盒子会先连发 repeat 事件而不等我们那个定时器
-                        fire.run();
                     }
+                    // repeat DOWN 不提前触发：只认 550ms 定时器，
+                    // 否则遥控器重复间隔短于阈值时长按形同虚设、还会误开菜单
                     return true;
                 }
                 x.removeCallbacks(fire);

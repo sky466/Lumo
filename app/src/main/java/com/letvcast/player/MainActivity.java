@@ -74,6 +74,8 @@ public class MainActivity extends Activity {
     private boolean stagePolling = false;
     /** 每次连接一个序号：超时判负之后，晚到的成功回调直接丢弃 */
     private int connectSeq = 0;
+    /** 在途连接的 SMB 客户端，超时时关掉它真正中止（WebDAV 无 close 接口，靠序号失效回调） */
+    private volatile SmbClient activeSmbClient;
 
     /** 连接超时上限：SMB2 握手本身 30 秒封顶，这里再兜一层，保证绝不会一直转圈 */
     private static final int CONNECT_TIMEOUT_MS = 35000;
@@ -118,7 +120,7 @@ public class MainActivity extends Activity {
         addButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showAddServerDialog(-1, null);
+                showAddServerDialog(null, null);
             }
         });
         // 齿轮 = 设置（v1.47 起「日志与诊断」只在设置里，主界面不再重复放一个按钮）
@@ -155,6 +157,7 @@ public class MainActivity extends Activity {
 
         // 上次播放异常退出 → 直接弹诊断，电视上没法连 adb
         if (App.engineAutoSwitched) {
+            App.engineAutoSwitched = false; // 只提示一次，主题切换 recreate 不再弹
             setStatus(App.engineSwitchMessage);
             Toast.makeText(this, "上次播放异常退出，已自动切换播放引擎", Toast.LENGTH_LONG).show();
             showSettingsDialog();
@@ -162,10 +165,7 @@ public class MainActivity extends Activity {
 
         requestStoragePermission();
 
-        // 调试入口（playurl / imgpath）优先，存在时不自动连接
-        boolean hasDebugTarget = handleDebugIntent();
-
-        maybeAutoConnect(hasDebugTarget, savedInstanceState);
+        maybeAutoConnect(savedInstanceState);
     }
 
     private boolean initialFocusDone = false;
@@ -174,7 +174,7 @@ public class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus) return;
-        if (initialFocusDone && getCurrentFocus() != null) return;
+        if (initialFocusDone) return; // 窗口焦点恢复不把焦点抢回第一张卡
         initialFocusDone = true;
         // 布局刚完成时 requestFocus 可能还抢不到，稍后再兜一次
         focusDefault();
@@ -201,14 +201,30 @@ public class MainActivity extends Activity {
      *   2. 这是本次进程第一次进主界面（从文件浏览返回不会再触发）
      *   3. 不是旋转/重启恢复（savedInstanceState == null），且距上次自动进入超过 20 秒
      */
-    private void maybeAutoConnect(boolean hasDebugTarget, Bundle savedInstanceState) {
-        if (hasDebugTarget) return;
+    private void maybeAutoConnect(Bundle savedInstanceState) {
         if (!Config.isAutoConnect(this)) return;
         if (savedInstanceState != null) return;
         if (autoConnectConsumed) return;
 
         final List<Config.HistoryItem> history = Config.getHistory(this);
         if (history.isEmpty()) return;
+        // 按稳定 id 找目标；旧版本没存 id 时迁移到第一条并记住
+        String targetId = Config.getAutoConnectTargetId(this);
+        Config.HistoryItem target = null;
+        if (targetId != null && !targetId.isEmpty()) {
+            for (Config.HistoryItem h : history) {
+                if (targetId.equals(h.id)) { target = h; break; }
+            }
+            if (target == null) {
+                // 目标已被删：关掉自动连接，不擅自连别的服务器
+                Config.setAutoConnect(this, false);
+                Config.setAutoConnectTargetId(this, "");
+                return;
+            }
+        } else {
+            target = history.get(0);
+            Config.setAutoConnectTargetId(this, target.id);
+        }
 
         long last = Config.getLastAutoConnectAt(this);
         long now = System.currentTimeMillis();
@@ -219,11 +235,12 @@ public class MainActivity extends Activity {
 
         autoConnectConsumed = true;
         Config.setLastAutoConnectAt(this, now);
-        setStatus("正在自动连接 " + history.get(0).host + " …");
+        setStatus("正在自动连接 " + target.host + " …");
+        final Config.HistoryItem t = target;
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (!isFinishing()) connectTo(history.get(0), 0);
+                if (!isFinishing()) connectTo(t);
             }
         }, 700);
     }
@@ -237,7 +254,6 @@ public class MainActivity extends Activity {
         hideStatus();
         refreshServers();
         refreshVolumes();
-        focusDefault();
     }
 
     @Override
@@ -289,7 +305,7 @@ public class MainActivity extends Activity {
      */
     private void migratePrefs() {
         if (Config.getUiSchema(this) >= Config.UI_SCHEMA) return;
-        Config.setAutoConnect(this, false);
+        // 自动连接默认已是关（Config 默认 false），不再需要迁移特例
         Config.setUiSchema(this, Config.UI_SCHEMA);
         LogBus.mark("UI", "migrated prefs to ui schema " + Config.UI_SCHEMA);
     }
@@ -298,6 +314,9 @@ public class MainActivity extends Activity {
 
     private void refreshServers() {
         final List<Config.HistoryItem> history = Config.getHistory(this);
+        View focused = getCurrentFocus();
+        final Object focusedId = (focused != null && focused.getParent() == serverList)
+                ? focused.getTag() : null;
         serverList.removeAllViews();
         if (history.isEmpty()) {
             serverEmpty.setVisibility(View.VISIBLE);
@@ -309,7 +328,18 @@ public class MainActivity extends Activity {
         if (serverScroll != null) serverScroll.setVisibility(View.VISIBLE);
         serverCount.setText(history.size() + " 个");
         for (int i = 0; i < history.size(); i++) {
-            serverList.addView(buildServerCard(history.get(i), i));
+            serverList.addView(buildServerCard(history.get(i)));
+        }
+        if (focusedId != null) {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    for (int i = 0; i < serverList.getChildCount(); i++) {
+                        View c = serverList.getChildAt(i);
+                        if (focusedId.equals(c.getTag())) { c.requestFocus(); return; }
+                    }
+                }
+            });
         }
     }
 
@@ -318,7 +348,7 @@ public class MainActivity extends Activity {
         return getResources().getConfiguration().screenWidthDp < 420;
     }
 
-    private View buildServerCard(final Config.HistoryItem h, final int index) {
+    private View buildServerCard(final Config.HistoryItem h) {
         final boolean isSmb = h.mode == 0;
         final boolean narrow = isNarrow();
         final LinearLayout row = new LinearLayout(this);
@@ -328,6 +358,7 @@ public class MainActivity extends Activity {
         row.setBackgroundResource(R.drawable.card_server);
         row.setFocusable(true);
         row.setClickable(true);
+        row.setTag(h.id);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rowLp.bottomMargin = dp(10);
@@ -399,21 +430,21 @@ public class MainActivity extends Activity {
         row.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                connectTo(h, index);
+                connectTo(h);
             }
         });
         // 长按（触摸按住 / 遥控器按住 OK）= 管理这条服务器；遥控器的「菜单」键同样打开
         Ui.bindLong(row, new Runnable() {
             @Override
             public void run() {
-                showServerActions(h, index);
+                showServerActions(h);
             }
         }, new View.OnKeyListener() {
             @Override
             public boolean onKey(View v, int keyCode, android.view.KeyEvent event) {
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN
                         && keyCode == android.view.KeyEvent.KEYCODE_MENU) {
-                    showServerActions(h, index);
+                    showServerActions(h);
                     return true;
                 }
                 return false;
@@ -454,7 +485,7 @@ public class MainActivity extends Activity {
     }
 
     /** 长按（或遥控器 MENU 键）弹出的管理菜单 */
-    private void showServerActions(final Config.HistoryItem h, final int index) {
+    private void showServerActions(final Config.HistoryItem h) {
         LinearLayout root = Ui.column(this);
         root.addView(Ui.title(this, prettyHost(h.host)));
         root.addView(Ui.subtitle(this, (h.mode == 0 ? "SMB" : "WebDAV") + " · " + subtitleOf(h)));
@@ -467,7 +498,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 dialog.dismiss();
-                connectTo(h, index);
+                connectTo(h);
             }
         });
         root.addView(open);
@@ -478,7 +509,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 dialog.dismiss();
-                showAddServerDialog(index, h);
+                showAddServerDialog(h.id, h);
             }
         });
         root.addView(edit);
@@ -489,7 +520,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 dialog.dismiss();
-                confirmDelete(h, index);
+                confirmDelete(h);
             }
         });
         root.addView(delete);
@@ -506,10 +537,11 @@ public class MainActivity extends Activity {
 
         dialog.show();
         Ui.relayout(this, dialog, 0.36);
-        open.requestFocus();
+        // 默认焦点放「取消」：长按未松手时菜单已打开，松手的 UP 落到这里不会误触发「打开」
+        cancel.requestFocus();
     }
 
-    private void confirmDelete(final Config.HistoryItem h, final int index) {
+    private void confirmDelete(final Config.HistoryItem h) {
         LinearLayout root = Ui.column(this);
         root.addView(Ui.title(this, "删除服务器"));
         Ui.gap(this, root, 8);
@@ -524,7 +556,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 dialog.dismiss();
-                Config.removeHistory(MainActivity.this, index);
+                Config.removeHistoryById(MainActivity.this, h.id);
                 refreshServers();
                 focusFirst();
                 Toast.makeText(MainActivity.this, "已删除", Toast.LENGTH_SHORT).show();
@@ -555,7 +587,7 @@ public class MainActivity extends Activity {
     }
 
     /** 连接并进入文件浏览 */
-    private void connectTo(final Config.HistoryItem h, final int index) {
+    private void connectTo(final Config.HistoryItem h) {
         if (connecting) return;
         connecting = true;
         final int connectMode = h.mode;
@@ -572,17 +604,26 @@ public class MainActivity extends Activity {
         final String pretty = prettyHost(host);
         setStatus("正在连接 " + pretty + " …");
         final int seq = ++connectSeq;
-        startStagePoll(statusText, "正在连接 " + pretty);
-        // 兜底：后端已经把每次读超时压到 8~10 秒，这里再加一层，绝不出现「一直正在连接」
+        startStagePoll(statusText, "正在连接 " + pretty, connectMode);
+        // 超时真中止：序号失效 + 关底层 SMB 连接，晚到成功回调直接丢弃
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
                 if (seq != connectSeq || !connecting) return;
+                connectSeq++;
                 connecting = false;
                 stopStagePoll();
-                String stage = Smb2Client.stageText();
-                setStatus("连接超时：卡在「" + (stage == null ? "未知" : stage)
-                        + "」，请检查地址/端口/共享名与账号");
+                SmbClient c = activeSmbClient;
+                if (c != null) {
+                    try { c.close(); } catch (Throwable ignored) { }
+                }
+                if (connectMode == 0) {
+                    String stage = Smb2Client.stageText();
+                    setStatus("连接超时：卡在「" + (stage == null ? "未知" : stage)
+                            + "」，请检查地址/端口/共享名与账号");
+                } else {
+                    setStatus("连接超时，请检查地址与账号");
+                }
                 Toast.makeText(MainActivity.this,
                         "连接超时，已中止", Toast.LENGTH_LONG).show();
             }
@@ -595,10 +636,12 @@ public class MainActivity extends Activity {
                 try {
                     if (connectMode == 0) {
                         SmbClient c = new SmbClient(host, share, user, pass);
+                        activeSmbClient = c;
                         try {
                             c.testConnection();
                             LogBus.mark("SMB", "connected " + host + "/" + share + " via " + c.info());
                         } finally {
+                            if (activeSmbClient == c) activeSmbClient = null;
                             c.close();
                         }
                     } else {
@@ -612,11 +655,24 @@ public class MainActivity extends Activity {
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (seq != connectSeq) return;   // 已经判超时了，晚到的结果丢掉
+                        if (seq != connectSeq) return;   // 已超时判负，晚到的结果丢掉
                         connecting = false;
                         stopStagePoll();
                         if (isFinishing()) return;
                         if (finalErr == null) {
+                            // 连接期间记录被删/被改：不复活、不覆盖新编辑
+                            Config.HistoryItem cur = Config.findHistory(MainActivity.this, h.id);
+                            if (cur == null) {
+                                setStatus("这条记录已被删除");
+                                return;
+                            }
+                            if (cur.mode != connectMode || !eq(cur.host, h.host)
+                                    || !eq(cur.share, h.share) || !eq(cur.user, h.user)
+                                    || !eq(cur.pass, h.pass) || !eq(cur.name, h.name)) {
+                                setStatus("这条记录已被修改，请重新点击连接");
+                                refreshServers();
+                                return;
+                            }
                             Config.saveCurrent(MainActivity.this, h.name, connectMode, host, share, user, pass);
                             Config.addHistory(MainActivity.this, h.name, connectMode, host, share, user, pass);
                             hideStatus();
@@ -694,6 +750,9 @@ public class MainActivity extends Activity {
      */
     private void refreshContinue() {
         if (continueRow == null) return;
+        View focused = getCurrentFocus();
+        final Object focusedUrl = (focused != null && focused.getParent() == continueRow)
+                ? focused.getTag() : null;
         continueRow.removeAllViews();
         java.util.List<Config.ContinueItem> items = Config.isContinueEnabled(this)
                 ? Config.getContinue(this, 6) : new java.util.ArrayList<Config.ContinueItem>();
@@ -706,6 +765,17 @@ public class MainActivity extends Activity {
         for (int i = 0; i < items.size(); i++) {
             Config.ContinueItem it = items.get(i);
             continueRow.addView(buildContinueCard(it, i == 0));
+        }
+        if (focusedUrl != null) {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    for (int i = 0; i < continueRow.getChildCount(); i++) {
+                        View c = continueRow.getChildAt(i);
+                        if (focusedUrl.equals(c.getTag())) { c.requestFocus(); return; }
+                    }
+                }
+            });
         }
         LogBus.mark("UI", "continue watching: " + items.size());
     }
@@ -781,7 +851,7 @@ public class MainActivity extends Activity {
                 refreshContinue();
             }
         });
-        if (first) card.setTag("first");
+        card.setTag(it.url);
         return card;
     }
 
@@ -894,8 +964,8 @@ public class MainActivity extends Activity {
     /**
      * SMB 与 WebDAV 合并到一个入口：顶部两个标签切换协议，下面同一套表单。
      *
-     * @param editIndex >=0 表示编辑已有记录（成功后替换而不是新增）
-     * @param prefill   编辑时的原始数据
+     * @param editId  非空表示编辑已有记录（按稳定 id 替换而不是新增）
+     * @param prefill 编辑时的原始数据
      */
     /** 扫描结果：点一项就把 IP 填进地址框 */
     private void showScanResultDialog(final List<String> hosts, final EditText hostEdit,
@@ -935,9 +1005,18 @@ public class MainActivity extends Activity {
         });
         root.addView(close);
         dialog.show();
+        // 遥控器初始焦点：第一项，没有就落在「关闭」
+        final View firstRow = root.getChildCount() > 3 ? root.getChildAt(3) : close;
+        firstRow.post(new Runnable() {
+            @Override
+            public void run() {
+                firstRow.requestFocus();
+            }
+        });
     }
 
-    private void showAddServerDialog(final int editIndex, final Config.HistoryItem prefill) {
+    private void showAddServerDialog(final String editId, final Config.HistoryItem prefill) {
+        final int[] dialogHeight = new int[]{WindowManager.LayoutParams.WRAP_CONTENT};
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         View root = getLayoutInflater().inflate(R.layout.dialog_add_server, null);
@@ -946,14 +1025,14 @@ public class MainActivity extends Activity {
         if (win != null) {
             win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             DisplayMetrics dm = getResources().getDisplayMetrics();
-            int width = (int) (dm.widthPixels * 0.52);
-            if (width > dp(760)) width = dp(760);
+            int width = Ui.dialogWidth(this, 0.52);
             // 电视只有 540dp 高，表单比屏幕高时会被裁掉底部按钮：短屏直接给固定高度，
             // 里面的 ScrollView 自己滚，按钮就永远看得见
             int height = WindowManager.LayoutParams.WRAP_CONTENT;
             if (dm.heightPixels / dm.density < 640) {
                 height = (int) (dm.heightPixels * 0.9);
             }
+            dialogHeight[0] = height;
             win.setLayout(width, height);
         }
         dialog.setCanceledOnTouchOutside(false);
@@ -969,7 +1048,7 @@ public class MainActivity extends Activity {
         final TextView dlgStatus = (TextView) root.findViewById(R.id.dlg_status);
         final TextView btnScan = (TextView) root.findViewById(R.id.btn_scan);
         final EditText nameEdit = (EditText) root.findViewById(R.id.edit_name);
-        if (editIndex >= 0 && prefill != null && prefill.name != null) {
+        if (editId != null && prefill != null && prefill.name != null) {
             nameEdit.setText(prefill.name);
         }
         final TextView btnSave = (TextView) root.findViewById(R.id.btn_save);
@@ -978,7 +1057,7 @@ public class MainActivity extends Activity {
 
         passEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
 
-        if (editIndex >= 0) {
+        if (editId != null) {
             dlgTitle.setText("编辑服务器");
             btnSave.setText("保存并连接");
         }
@@ -1026,6 +1105,7 @@ public class MainActivity extends Activity {
                 int vis = smb ? View.VISIBLE : View.GONE;
                 labelShare.setVisibility(vis);
                 shareEdit.setVisibility(vis);
+                btnScan.setVisibility(vis); // 扫描找的是 445，只在 SMB 模式显示
             }
         };
         applyMode.run();
@@ -1095,20 +1175,29 @@ public class MainActivity extends Activity {
                 btnSave.setEnabled(false);
                 btnCancel.setEnabled(false);
                 showDlgStatus(dlgStatus, "正在连接测试…");
-                startStagePoll(dlgStatus, "正在连接测试");
+                startStagePoll(dlgStatus, "正在连接测试", m);
 
                 final int seq = ++connectSeq;
                 ui.postDelayed(new Runnable() {
                     @Override
                     public void run() {
                         if (seq != connectSeq) return;
+                        connectSeq++; // 真失效：晚到成功回调丢弃
                         stopStagePoll();
+                        SmbClient c = activeSmbClient;
+                        if (c != null) {
+                            try { c.close(); } catch (Throwable ignored) { }
+                        }
                         btnSave.setEnabled(true);
                         btnCancel.setEnabled(true);
-                        String stage = Smb2Client.stageText();
-                        showDlgStatus(dlgStatus, "连接超时：卡在「"
-                                + (stage == null ? "未知" : stage)
-                                + "」，检查共享名与账号后重试");
+                        if (m == 0) {
+                            String stage = Smb2Client.stageText();
+                            showDlgStatus(dlgStatus, "连接超时：卡在「"
+                                    + (stage == null ? "未知" : stage)
+                                    + "」，检查共享名与账号后重试");
+                        } else {
+                            showDlgStatus(dlgStatus, "连接超时，检查地址与账号后重试");
+                        }
                     }
                 }, CONNECT_TIMEOUT_MS);
 
@@ -1119,11 +1208,13 @@ public class MainActivity extends Activity {
                         try {
                             if (m == 0) {
                                 SmbClient c = new SmbClient(finalHost, finalShare, user, pass);
+                                activeSmbClient = c;
                                 try {
                                     c.testConnection();
                                     LogBus.mark("SMB", "connected " + finalHost + "/" + finalShare
                                             + " via " + c.info());
                                 } finally {
+                                    if (activeSmbClient == c) activeSmbClient = null;
                                     c.close();
                                 }
                             } else {
@@ -1143,14 +1234,18 @@ public class MainActivity extends Activity {
                                 stopStagePoll();
                                 btnSave.setEnabled(true);
                                 btnCancel.setEnabled(true);
-                                if (isFinishing()) return;
+                                if (isFinishing() || !dialog.isShowing()) return;
                                 if (finalErr != null) {
                                     showDlgStatus(dlgStatus, "连接失败：" + finalErr);
                                     return;
                                 }
-                                if (editIndex >= 0) {
-                                    Config.updateHistory(MainActivity.this, editIndex, srvName, m,
-                                            finalHost, finalShare, user, pass);
+                                if (editId != null) {
+                                    boolean ok = Config.updateHistoryById(MainActivity.this,
+                                            editId, srvName, m, finalHost, finalShare, user, pass);
+                                    if (!ok) {
+                                        showDlgStatus(dlgStatus, "这条记录已被删除，未保存");
+                                        return;
+                                    }
                                 } else {
                                     Config.addHistory(MainActivity.this, srvName, m, finalHost,
                                             finalShare, user, pass);
@@ -1171,10 +1266,8 @@ public class MainActivity extends Activity {
         dialog.show();
         Window shown = dialog.getWindow();
         if (shown != null) {
-            DisplayMetrics dm2 = getResources().getDisplayMetrics();
-            int w2 = (int) (dm2.widthPixels * 0.52);
-            if (w2 > dp(760)) w2 = dp(760);
-            shown.setLayout(w2, WindowManager.LayoutParams.WRAP_CONTENT);
+            // show 后重套宽度，但保留短屏算好的固定高度，别把防裁修复覆盖掉
+            shown.setLayout(Ui.dialogWidth(this, 0.52), dialogHeight[0]);
         }
         hostEdit.requestFocus();
     }
@@ -1272,18 +1365,6 @@ public class MainActivity extends Activity {
         });
         root.addView(continueRow2);
 
-        Ui.gap(this, root, 10);
-        final TextView thumbRow = Ui.action(this, thumbsText(), false);
-        thumbRow.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean next = !Config.getThumbs(MainActivity.this);
-                Config.setThumbs(MainActivity.this, next);
-                thumbRow.setText(thumbsText());
-                if (!next) ThumbCache.clearAll(MainActivity.this);
-            }
-        });
-        root.addView(thumbRow);
 
         // ===== 网络 =====
         root.addView(Ui.section(this, "网络"));
@@ -1316,6 +1397,16 @@ public class MainActivity extends Activity {
         });
         root.addView(smbRow);
 
+        Ui.gap(this, root, 10);
+        final TextView backendRow = Ui.action(this, backendText(), false);
+        backendRow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBackendDialog();
+            }
+        });
+        root.addView(backendRow);
+
         // ===== 维护 =====
         root.addView(Ui.section(this, "维护"));
         Ui.gap(this, root, 10);
@@ -1330,12 +1421,12 @@ public class MainActivity extends Activity {
         root.addView(logRow);
 
         Ui.gap(this, root, 10);
-        TextView clear = Ui.action(this, "清空崩溃日志", false);
+        TextView clear = Ui.action(this, "清空全部日志", false);
         clear.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 LogBus.clearAbnormal();
-                Toast.makeText(MainActivity.this, "已清空历史崩溃日志", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "已清空全部日志", Toast.LENGTH_SHORT).show();
             }
         });
         root.addView(clear);
@@ -1357,6 +1448,95 @@ public class MainActivity extends Activity {
             public void run() {
                 engineRow.requestFocus();
                 scrollDialogToTop(dialog);
+            }
+        });
+    }
+
+    private String backendText() {
+        return Config.isBackendEnabled(this)
+                ? "手机后端：" + PushServer.url() + "（推链接/装应用/日志）"
+                : "手机后端：已关闭";
+    }
+
+    /** 手机后端入口：二维码 + 地址 + 开关 */
+    private void showBackendDialog() {
+        final LinearLayout root = Ui.column(this);
+        root.addView(Ui.title(this, "手机后端"));
+        root.addView(Ui.subtitle(this, "手机扫码或浏览器打开下面地址：推链接播放、上传 APK 安装、看日志"));
+        final Dialog dialog = Ui.dialog(this, root, 0.5);
+
+        final String url = PushServer.url();
+        try {
+            QrCode qr = QrCode.encodeText(url, QrCode.Ecc.MEDIUM);
+            int scale = 8;
+            int border = 2;
+            int size = (qr.size + border * 2) * scale;
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                    size, size, android.graphics.Bitmap.Config.RGB_565);
+            for (int y = 0; y < qr.size + border * 2; y++) {
+                for (int x = 0; x < qr.size + border * 2; x++) {
+                    boolean dark = x >= border && x < qr.size + border
+                            && y >= border && y < qr.size + border
+                            && qr.getModule(x - border, y - border);
+                    int color = dark ? Color.BLACK : Color.WHITE;
+                    for (int dy = 0; dy < scale; dy++) {
+                        for (int dx = 0; dx < scale; dx++) {
+                            bmp.setPixel(x * scale + dx, y * scale + dy, color);
+                        }
+                    }
+                }
+            }
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(bmp);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(220), dp(220));
+            lp.gravity = Gravity.CENTER_HORIZONTAL;
+            lp.topMargin = dp(14);
+            root.addView(iv, lp);
+        } catch (Throwable t) {
+            LogBus.mark("PUSH", "qr fail: " + t);
+        }
+
+        TextView addr = Ui.subtitle(this, url);
+        addr.setGravity(Gravity.CENTER);
+        addr.setTextSize(18);
+        root.addView(addr);
+
+        Ui.gap(this, root, 14);
+        final TextView toggle = Ui.action(this,
+                Config.isBackendEnabled(this) ? "关闭后端" : "开启后端", false);
+        toggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean next = !Config.isBackendEnabled(MainActivity.this);
+                Config.setBackendEnabled(MainActivity.this, next);
+                if (next) {
+                    BackendService.start(MainActivity.this);
+                } else {
+                    PushServer.stop();
+                }
+                toggle.setText(next ? "关闭后端" : "开启后端");
+                Toast.makeText(MainActivity.this,
+                        next ? "后端已开启：" + PushServer.url() : "后端已关闭",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        root.addView(toggle);
+
+        Ui.gap(this, root, 10);
+        TextView close = Ui.primary(this, "关闭");
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+        root.addView(close);
+
+        dialog.show();
+        close.post(new Runnable() {
+            @Override
+            public void run() {
+                close.requestFocus();
             }
         });
     }
@@ -1383,7 +1563,7 @@ public class MainActivity extends Activity {
         root.addView(tv);
 
         Ui.gap(this, root, 16);
-        TextView clear = Ui.ghost(this, "清空崩溃日志");
+        TextView clear = Ui.ghost(this, "清空全部日志");
         clear.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1442,8 +1622,13 @@ public class MainActivity extends Activity {
     }
 
     /** 开始刷新「正在连接 …」后面的实时阶段 */
-    private void startStagePoll(final TextView target, final String prefix) {
+    private void startStagePoll(final TextView target, final String prefix, int mode) {
         stopStagePoll();
+        if (mode != 0) {
+            // WebDAV 没有 SMB 阶段，别把 SMB 的阶段文案串过来
+            if (target != null) target.setText(prefix + " …");
+            return;
+        }
         stagePolling = true;
         stagePoll = new Runnable() {
             @Override
@@ -1492,9 +1677,6 @@ public class MainActivity extends Activity {
         return "播放引擎：" + Config.getEngineName(this);
     }
 
-    private String thumbsText() {
-        return "文件列表缩略图：" + (Config.getThumbs(this) ? "开" : "关");
-    }
 
     private String smbProtoText() {
         return "SMB 协议：" + Config.SMB_PROTO_NAMES[Config.getSmbProtocol(this)];
@@ -1528,60 +1710,33 @@ public class MainActivity extends Activity {
         if (statusText != null) statusText.setVisibility(View.GONE);
     }
 
-    /** @return 是否有调试入口（playurl / imgpath） */
-    private boolean handleDebugIntent() {
-        Intent it = getIntent();
-        if (it == null) return false;
-        String playUrl = it.getStringExtra("playurl");
-        String imgPath = it.getStringExtra("imgpath");
-        String localPath = it.getStringExtra("localpath");
-        boolean hasTarget = (playUrl != null && !playUrl.isEmpty())
-                || (imgPath != null && !imgPath.isEmpty())
-                || (localPath != null && !localPath.isEmpty());
-
-        if (playUrl != null && !playUrl.isEmpty()) {
-            Intent pi = new Intent(this, PlayerActivity.class);
-            pi.putExtra("url", playUrl);
-            pi.putExtra("name", playUrl);
-            pi.putExtra("mode", it.getIntExtra("playmode", 1));
-            pi.putExtra("user", it.getStringExtra("playuser"));
-            pi.putExtra("pass", it.getStringExtra("playpass"));
-            pi.putExtra("engine", it.getIntExtra("playengine", Config.getEngine(this)));
-            pi.putExtra("folder", it.getStringExtra("folder"));
-            startActivity(pi);
-        }
-        if (imgPath != null && !imgPath.isEmpty()) {
-            Intent ii = new Intent(this, ImageActivity.class);
-            ii.putExtra("mode", it.getIntExtra("imgmode", 1));
-            ii.putExtra("host", it.getStringExtra("imghost"));
-            ii.putExtra("share", it.getStringExtra("imgshare"));
-            ii.putExtra("user", it.getStringExtra("imguser"));
-            ii.putExtra("pass", it.getStringExtra("imgpass"));
-            ii.putExtra("path", imgPath);
-            ii.putExtra("name", imgPath);
-            startActivity(ii);
-        }
-        if (localPath != null && !localPath.isEmpty()) {
-            Intent bi = new Intent(this, BrowseActivity.class);
-            bi.putExtra("mode", 2);
-            bi.putExtra("path", localPath);
-            bi.putExtra("local_root", localPath);
-            bi.putExtra("local_label", it.getStringExtra("locallabel") == null
-                    ? "本地存储" : it.getStringExtra("locallabel"));
-            startActivity(bi);
-        }
-        return hasTarget;
-    }
-
-    /** 读 U 盘需要存储权限；Android 4.3 上无运行时权限，这句等于空操作 */
+    /**
+     * 读 U 盘需要存储权限；Android 4.3 上无运行时权限，这句等于空操作。
+     * API33+ 申请 READ_MEDIA_VIDEO/IMAGES，23~32 申请 READ_EXTERNAL_STORAGE；
+     * 问过一次被拒就不再每次启动重复弹。
+     */
     private void requestStoragePermission() {
         if (Build.VERSION.SDK_INT < 23) return;
         try {
-            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED) {
-                return;
+            String[] perms;
+            if (Build.VERSION.SDK_INT >= 33) {
+                perms = new String[]{
+                        Manifest.permission.READ_MEDIA_VIDEO,
+                        Manifest.permission.READ_MEDIA_IMAGES};
+            } else {
+                perms = new String[]{Manifest.permission.READ_EXTERNAL_STORAGE};
             }
-            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_STORAGE);
+            boolean allGranted = true;
+            for (String perm : perms) {
+                if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+                    allGranted = false;
+                    break;
+                }
+            }
+            if (allGranted) return;
+            if (Config.wasStoragePermissionAsked(this)) return;
+            Config.markStoragePermissionAsked(this);
+            requestPermissions(perms, REQ_STORAGE);
         } catch (Throwable ignored) {
         }
     }

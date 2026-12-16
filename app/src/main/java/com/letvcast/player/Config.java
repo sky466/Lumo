@@ -3,8 +3,10 @@ package com.letvcast.player;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -28,6 +30,13 @@ public class Config {
     private static final String KEY_INTRO_SKIP = "intro_skip_ms";
     private static final String KEY_OUTRO_SKIP = "outro_skip_ms";
     private static final String KEY_AUTO_CONNECT = "auto_connect";
+    private static final String KEY_AUTO_CONNECT_ID = "auto_connect_id";
+    private static final String KEY_HISTORY_BACKUP = "history_backup_corrupt";
+    private static final String KEY_HISTORY_CORRUPT = "history_corrupt";
+    private static final String KEY_RESUME_INDEX = "resume_index";
+    private static final String KEY_PLAYBACK_ABNORMAL = "playback_abnormal";
+    private static final String KEY_STORAGE_ASKED = "storage_permission_asked";
+    private static final int RESUME_MAX = 200;
     private static final String KEY_SORT_KEY = "sort_key";
     private static final String KEY_SORT_DESC = "sort_desc";
     // v1.47 比例改成「适应屏幕 / 16:9 / 4:3 / 原始像素」（都不裁切），换 key 让老取值一律回到「适应屏幕」
@@ -43,16 +52,11 @@ public class Config {
     public static final int ENGINE_SCHEMA = 145;
 
     /**
-     * 播放引擎（v1.42：删掉 VLC 硬解/软解，并把「VideoView」并进系统解码）。
-     *
-     * <p>为什么砍 VLC：老电视上 VLC 的 armv7 原生库既吃 CPU 又常崩，实际没人用，
-     * 却让 APK 多背了 30 多 MB 的 .so。ijkplayer 软解已经能兜住 RMVB/WMV/FLV/MPEG2。
-     *
-     * <p>为什么砍 VideoView：它自己管 Surface，转不了、缩放不了、seek 也慢，
-     * 和「系统解码」是同一条解码路径，改成 TextureView 渲染后没有存在的理由。
-     * 真正需要老渲染路径的机器，用「诊断 → 渲染方式 → SurfaceView 兼容」。
+     * 播放引擎共 5 种（v1.44 恢复 VideoView 后定型）：
+     * ijk 硬解 / ijk 软解 / 系统解码 / 系统解码+VideoView / ijk 软解 RGB32。
+     * 编号只是历史顺序，不代表降级顺序；自动降级走 {@link #nextEngine(int)} 的单向链。
      */
-    /** 引擎顺序 = 自愈降级顺序：先试最流畅的，失败再退到兼容性最好的 */
+    /** 引擎编号（历史顺序，勿按编号大小理解降级） */
     public static final int ENGINE_IJK_HW = 0;        // ijkplayer 硬解（mediacodec）
     public static final int ENGINE_IJK_SW = 1;        // ijkplayer 软解（全格式）
     public static final int ENGINE_MP = 2;            // 系统 MediaPlayer（可旋转/缩放）
@@ -90,6 +94,21 @@ public class Config {
         return ENGINE_IJK_HW;
     }
 
+    /**
+     * 单向降级链（不环绕）：硬解→系统解码→VideoView；软解→RGB32→系统解码→VideoView。
+     * VideoView 已是最省/最兼容的一档，失败返回 -1 表示无可降级。
+     */
+    public static int nextEngine(int cur) {
+        switch (cur) {
+            case ENGINE_IJK_HW: return ENGINE_MP;
+            case ENGINE_IJK_SW: return ENGINE_IJK_RV32;
+            case ENGINE_IJK_RV32: return ENGINE_MP;
+            case ENGINE_MP: return ENGINE_VIDEOVIEW;
+            case ENGINE_VIDEOVIEW:
+            default: return -1;
+        }
+    }
+
     public static int getEngine(Context ctx) {
         int def = defaultEngine(ctx);
         int e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_ENGINE, def);
@@ -114,11 +133,27 @@ public class Config {
 
     /* ==================== 片头/片尾：按文件夹生效 ====================
      * 同一个文件夹（同一部剧/同一批番）共用一套片头片尾；换文件夹互不影响。
-     * key 用「文件夹相对路径」的 hash+长度，避免中文长路径直接当 prefs key。
+     * key 用「文件夹相对路径」的 SHA-256 截断，避免中文长路径直接当 prefs key。
      */
+    /** SHA-256 截断做 key：旧 hashCode+长度会碰撞串扰（v1.51 换 key，旧续播点/片头片尾重置一次） */
+    private static String shaKey(String kind, String value) {
+        String v = value == null ? "" : value;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest((kind + "\0" + v).getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder(kind).append('_');
+            for (int i = 0; i < 16 && i < d.length; i++) {
+                sb.append(Character.forDigit((d[i] >> 4) & 0xf, 16));
+                sb.append(Character.forDigit(d[i] & 0xf, 16));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return kind + "_" + Integer.toHexString(v.hashCode()) + "_" + v.length();
+        }
+    }
+
     private static String folderKey(String kind, String folder) {
-        String f = folder == null ? "" : folder.trim();
-        return kind + "_" + Integer.toHexString(f.hashCode()) + "_" + f.length();
+        return shaKey(kind, folder == null ? "" : folder.trim());
     }
 
     public static long getIntroSkipMs(Context ctx, String folder) {
@@ -147,8 +182,7 @@ public class Config {
 
     /* ==================== 断点续播（按文件） ==================== */
     private static String resumeKey(String url) {
-        String u = url == null ? "" : url;
-        return "resume_" + Integer.toHexString(u.hashCode()) + "_" + u.length();
+        return shaKey("resume", url == null ? "" : url);
     }
 
     public static long getResumeMs(Context ctx, String url) {
@@ -156,11 +190,31 @@ public class Config {
                 .getLong(resumeKey(url), 0L);
     }
 
-    /** ms<=0 表示清除该文件的续播点 */
+    /** ms<=0 表示清除该文件的续播点；条目封顶 RESUME_MAX，超出淘汰最旧的 */
     public static void setResumeMs(Context ctx, String url, long ms) {
-        SharedPreferences.Editor e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        if (ms <= 0) e.remove(resumeKey(url));
-        else e.putLong(resumeKey(url), ms);
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String key = resumeKey(url);
+        List<String> index = new ArrayList<String>();
+        String raw = sp.getString(KEY_RESUME_INDEX, "");
+        if (raw != null && !raw.isEmpty()) {
+            for (String k : raw.split("\n")) if (!k.isEmpty() && !k.equals(key)) index.add(k);
+        }
+        SharedPreferences.Editor e = sp.edit();
+        if (ms <= 0) {
+            e.remove(key);
+        } else {
+            e.putLong(key, ms);
+            index.add(0, key);
+            while (index.size() > RESUME_MAX) {
+                e.remove(index.remove(index.size() - 1));
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String k : index) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(k);
+        }
+        e.putString(KEY_RESUME_INDEX, sb.toString());
         e.apply();
     }
 
@@ -341,14 +395,49 @@ public class Config {
                 .putLong(KEY_LAST_AUTO_CONNECT, when).apply();
     }
 
-    /** 启动时自动连接上次的服务器 */
+    /** 启动时自动连接指定服务器（默认关；目标按稳定 id 存，删目标自动关） */
+    /** 手机后端（推链接/装应用/日志）开关，默认开 */
+    public static boolean isBackendEnabled(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("backend_enabled", true);
+    }
+
+    public static void setBackendEnabled(Context ctx, boolean v) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("backend_enabled", v).apply();
+    }
+
     public static boolean isAutoConnect(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CONNECT, true);
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CONNECT, false);
     }
 
     public static void setAutoConnect(Context ctx, boolean v) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences.Editor e = sp.edit().putBoolean(KEY_AUTO_CONNECT, v);
+        if (v && sp.getString(KEY_AUTO_CONNECT_ID, "").isEmpty()) {
+            List<HistoryItem> list = getHistory(ctx);
+            if (!list.isEmpty()) e.putString(KEY_AUTO_CONNECT_ID, list.get(0).id);
+        }
+        e.commit();
+    }
+
+    public static String getAutoConnectTargetId(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_AUTO_CONNECT_ID, "");
+    }
+
+    public static void setAutoConnectTargetId(Context ctx, String id) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putBoolean(KEY_AUTO_CONNECT, v).commit();
+                .putString(KEY_AUTO_CONNECT_ID, id == null ? "" : id).commit();
+    }
+
+    /** 存储权限是否已经问过（被拒后不要每次启动都弹） */
+    public static boolean wasStoragePermissionAsked(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_STORAGE_ASKED, false);
+    }
+
+    public static void markStoragePermissionAsked(Context ctx) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_STORAGE_ASKED, true).apply();
     }
 
     /** 字幕字号（sp）与位置（0 底部 1 中间 2 顶部） */
@@ -433,45 +522,61 @@ public class Config {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_UI_SCHEMA, v).apply();
     }
 
-    /** 替换某条服务器记录（编辑用），失败返回 false */
-    public static boolean updateHistory(Context ctx, int index, int mode, String host, String share,
-                                        String user, String pass) {
-        return updateHistory(ctx, index, "", mode, host, share, user, pass);
-    }
-
-    public static boolean updateHistory(Context ctx, int index, String name, int mode, String host,
-                                        String share, String user, String pass) {
+    /** 按稳定 id 替换某条服务器记录（编辑用）；记录已被删返回 false，不复活 */
+    public static boolean updateHistoryById(Context ctx, String id, String name, int mode,
+                                            String host, String share, String user, String pass) {
+        if (id == null || id.isEmpty()) return false;
         List<HistoryItem> list = getHistory(ctx);
-        if (index < 0 || index >= list.size()) return false;
+        int at = -1;
+        for (int i = 0; i < list.size(); i++) {
+            if (id.equals(list.get(i).id)) { at = i; break; }
+        }
+        if (at < 0) return false;
         HistoryItem item = new HistoryItem();
+        item.id = id;
         item.mode = mode;
         item.name = name == null ? "" : name.trim();
         item.host = host == null ? "" : host;
         item.share = share == null ? "" : share;
         item.user = user == null ? "" : user;
         item.pass = pass == null ? "" : pass;
-        list.remove(index);
-        // 去重：同 mode+host+share 的旧记录删掉，再把编辑后的放最前
-        for (int i = 0; i < list.size(); i++) {
+        list.remove(at);
+        for (int i = list.size() - 1; i >= 0; i--) {
             HistoryItem h = list.get(i);
-            if (h.mode == item.mode && eq(h.host, item.host) && eq(h.share, item.share)) {
+            if (h.mode == item.mode && eq(h.host, item.host)
+                    && eq(h.share, item.share) && eq(h.user, item.user)) {
                 list.remove(i);
-                i--;
             }
         }
         list.add(0, item);
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_HISTORY, toJson(list)).apply();
-        return true;
+        return writeHistory(ctx, list);
     }
 
-    /** 删除一条历史/服务器记录 */
-    public static void removeHistory(Context ctx, int index) {
+    /** 按稳定 id 删除一条历史/服务器记录；删的正是自动连接目标时一并关掉自动连接 */
+    public static void removeHistoryById(Context ctx, String id) {
+        if (id == null || id.isEmpty()) return;
         List<HistoryItem> list = getHistory(ctx);
-        if (index < 0 || index >= list.size()) return;
-        list.remove(index);
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_HISTORY, toJson(list)).apply();
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (id.equals(list.get(i).id)) list.remove(i);
+        }
+        writeHistory(ctx, list);
+        if (id.equals(getAutoConnectTargetId(ctx))) {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_AUTO_CONNECT, false)
+                    .putString(KEY_AUTO_CONNECT_ID, "").commit();
+        }
+    }
+
+    public static HistoryItem findHistory(Context ctx, String id) {
+        if (id == null || id.isEmpty()) return null;
+        for (HistoryItem h : getHistory(ctx)) {
+            if (id.equals(h.id)) return h;
+        }
+        return null;
+    }
+
+    public static boolean historyExists(Context ctx, String id) {
+        return findHistory(ctx, id) != null;
     }
 
     public static String getEngineName(Context ctx) {
@@ -486,25 +591,10 @@ public class Config {
         return (v < 0 || v > 2) ? 0 : v;
     }
 
-    /** 文件列表缩略图 / 视频首帧海报（默认开，可关掉省内存） */
-    /**
-     * 旋转方式：0 = 原样旋转（像素大小完全不变，超出屏幕的部分居中裁掉）
-     *           1 = 适应屏幕（转过来后等比缩到屏幕内）
-     *           2 = 铺满屏幕（转过来后等比放大到填满可用区域）
-     */
-    public static boolean getThumbs(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_THUMBS, true);
-    }
-
-    public static void setThumbs(Context ctx, boolean v) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putBoolean(KEY_THUMBS, v).apply();
-    }
-
     /** 主题：0 = 深色（影院），1 = 浅色（白天） */
-    /* ==================== 视频渲染方式（v1.41） ====================
-     * 0 = TextureView：旋转/缩放/平移都是 View 变换，老电视上能不能吃住因固件而异；
-     * 1 = SurfaceView：老版本一直在用的路径，性能最稳，但不支持旋转（转不了）。
+    /* ==================== 视频渲染方式 ====================
+     * 0 = 自动：平常 SurfaceView，旋转/缩放时切 TextureView
+     * 1 = 总是 TextureView；2 = 总是 SurfaceView（最省，不能旋转/缩放）
      */
     public static final int RENDER_AUTO = 0;       // 平常 SurfaceView（硬件叠加，最流畅），旋转/缩放时自动切 TextureView
     public static final int RENDER_TEXTURE = 1;    // 始终 TextureView（所有机型统一，但 4K 面板上合成开销大）
@@ -554,7 +644,20 @@ public class Config {
                 .putBoolean(KEY_IN_PLAYBACK, v).commit();
     }
 
+    /** 播放中后台线程异常标志：下次启动自愈判定用（判定后清除） */
+    public static boolean isPlaybackAbnormal(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_PLAYBACK_ABNORMAL, false);
+    }
+
+    public static void setPlaybackAbnormal(Context ctx, boolean v) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_PLAYBACK_ABNORMAL, v).commit();
+    }
+
     public static class HistoryItem {
+        /** 稳定 id：编辑/删除/自动连接目标都按它认，不按列表下标 */
+        public String id = "";
         public int mode;       // 0=SMB, 1=WebDAV
         /** 用户给这台服务器起的名字（可空，空了就显示地址） */
         public String name;
@@ -612,21 +715,21 @@ public class Config {
         addHistory(ctx, "", mode, host, share, user, pass);
     }
 
-    public static void addHistory(Context ctx, String name, int mode, String host, String share,
-                                  String user, String pass) {
-        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    /** 加入历史并返回记录 id；同 mode+host+share+user 已存在则复用其 id 并挪到最前 */
+    public static String addHistory(Context ctx, String name, int mode, String host, String share,
+                                    String user, String pass) {
         List<HistoryItem> list = getHistory(ctx);
-
-        // 去重：如果已存在相同 mode+host+share，先移除旧的
-        for (int i = 0; i < list.size(); i++) {
+        String reuseId = "";
+        for (int i = list.size() - 1; i >= 0; i--) {
             HistoryItem h = list.get(i);
-            if (h.mode == mode && eq(h.host, host) && eq(h.share, share)) {
+            if (h.mode == mode && eq(h.host, host) && eq(h.share, share)
+                    && eq(h.user, user == null ? "" : user)) {
+                reuseId = h.id == null ? "" : h.id;
                 list.remove(i);
-                i--;
             }
         }
-
         HistoryItem item = new HistoryItem();
+        item.id = reuseId.isEmpty() ? UUID.randomUUID().toString() : reuseId;
         item.mode = mode;
         item.name = name == null ? "" : name.trim();
         item.host = host;
@@ -634,34 +737,69 @@ public class Config {
         item.user = user == null ? "" : user;
         item.pass = pass == null ? "" : pass;
         list.add(0, item);
-
-        // 最多保留 20 条
         while (list.size() > 20) list.remove(list.size() - 1);
-
-        sp.edit().putString(KEY_HISTORY, toJson(list)).apply();
+        writeHistory(ctx, list);
+        return item.id;
     }
 
     public static List<HistoryItem> getHistory(Context ctx) {
-        String json = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_HISTORY, "");
-        List<HistoryItem> list = new ArrayList<>();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String json = sp.getString(KEY_HISTORY, "");
+        List<HistoryItem> list = new ArrayList<HistoryItem>();
         if (json == null || json.isEmpty()) return list;
         try {
             JSONArray arr = new JSONArray(json);
+            boolean migrated = false;
+            java.util.HashMap<String, Integer> seen = new java.util.HashMap<String, Integer>();
             for (int i = 0; i < arr.length(); i++) {
-                // optJSONObject：某一条坏了就跳过它，而不是整个列表解析失败、后续再被回写覆盖
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
                 HistoryItem h = new HistoryItem();
+                h.id = o.optString("id", "");
                 h.mode = o.optInt("mode", 1);
                 h.name = o.optString("name", "");
                 h.host = o.optString("host", "");
                 h.share = o.optString("share", "");
                 h.user = o.optString("user", "");
                 h.pass = o.optString("pass", "");
+                if (h.id.isEmpty()) {
+                    String base = h.mode + "|" + h.host + "|" + h.share + "|" + h.user;
+                    Integer n = seen.get(base);
+                    int occ = n == null ? 0 : n.intValue();
+                    seen.put(base, occ + 1);
+                    h.id = shaKey("hist", base + "|" + occ);
+                    migrated = true;
+                }
                 list.add(h);
             }
-        } catch (Exception ignored) {}
+            if (migrated) writeHistory(ctx, list);
+        } catch (Exception e) {
+            // 顶层 JSON 损坏：原样备份并打标记，禁止之后用空列表回写覆盖
+            try {
+                if (!json.equals(sp.getString(KEY_HISTORY_BACKUP, ""))) {
+                    sp.edit().putString(KEY_HISTORY_BACKUP, json)
+                            .putBoolean(KEY_HISTORY_CORRUPT, true).commit();
+                } else if (!sp.getBoolean(KEY_HISTORY_CORRUPT, false)) {
+                    sp.edit().putBoolean(KEY_HISTORY_CORRUPT, true).commit();
+                }
+            } catch (Throwable ignored) {
+            }
+            return new ArrayList<HistoryItem>();
+        }
         return list;
+    }
+
+    /**
+     * 写历史。损坏标记在时拒绝空列表回写（那正是把损坏数据冲掉的路径）；
+     * 用户明确新增/编辑出非空列表时允许写入并清标记，备份仍保留。
+     */
+    private static boolean writeHistory(Context ctx, List<HistoryItem> list) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (list.isEmpty() && sp.getBoolean(KEY_HISTORY_CORRUPT, false)) return false;
+        SharedPreferences.Editor e = sp.edit().putString(KEY_HISTORY, toJson(list));
+        if (!list.isEmpty()) e.putBoolean(KEY_HISTORY_CORRUPT, false);
+        e.apply();
+        return true;
     }
 
     private static String toJson(List<HistoryItem> list) {
@@ -669,6 +807,7 @@ public class Config {
         for (HistoryItem h : list) {
             JSONObject o = new JSONObject();
             try {
+                o.put("id", h.id == null ? "" : h.id);
                 o.put("mode", h.mode);
                 o.put("name", h.name == null ? "" : h.name);
                 o.put("host", h.host);
@@ -676,7 +815,8 @@ public class Config {
                 o.put("user", h.user);
                 o.put("pass", h.pass);
                 arr.put(o);
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
         return arr.toString();
     }

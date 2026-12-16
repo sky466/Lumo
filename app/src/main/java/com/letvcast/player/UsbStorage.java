@@ -4,13 +4,13 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Environment;
 import android.os.StatFs;
-import android.os.storage.StorageManager;
-import android.os.storage.StorageVolume;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -58,11 +58,17 @@ public class UsbStorage {
             "ntfs", "ntfs3", "fuseblk", "fuse.exfat", "fuse.ntfs", "udf", "iso9660", "cdfs"
     };
 
-    /** 明确不是移动存储的文件系统：哪怕挂在 /mnt/xxx 下面也一律不算 */
-    private static final String[] INTERNAL_FS = {
-            "ext2", "ext3", "ext4", "f2fs", "yaffs2", "yaffs", "ubifs", "squashfs",
+    /** 伪文件系统：永远不是移动存储，设备来源再像也不算 */
+    private static final String[] PSEUDO_FS = {
             "tmpfs", "ramfs", "devtmpfs", "rootfs", "overlay", "proc", "sysfs",
-            "devpts", "cgroup", "selinuxfs", "debugfs", "tracefs", "configfs", "binder"
+            "devpts", "cgroup", "selinuxfs", "debugfs", "tracefs", "configfs", "binder",
+            "squashfs"
+    };
+
+    /** 内部存储常见文件系统：设备来源不明确时不算移动存储；
+     *  但 sda/vold 设备上的 ext4 U 盘靠设备来源判定先行通过 */
+    private static final String[] INTERNAL_FS = {
+            "ext2", "ext3", "ext4", "f2fs", "yaffs2", "yaffs", "ubifs"
     };
 
     /** 这些路径下的东西永远不是「用户插进来的 U 盘」 */
@@ -93,13 +99,16 @@ public class UsbStorage {
 
         List<Volume> out = new ArrayList<Volume>();
         String primary = primaryStorage();
+        Set<String> seenCanon = new HashSet<String>();
         for (Volume v : found.values()) {
             if (v.path == null || v.path.isEmpty()) continue;
             File f = new File(v.path);
             if (!f.isDirectory() || !f.canRead()) continue;
-            String abs = absolute(f);
-            if (primary != null && abs.equals(primary)) continue;
-            if (isDeniedPath(abs)) continue;
+            String canon = canonical(f);
+            if (canon == null) continue;
+            if (!seenCanon.add(canon)) continue;      // 同一卷的多个入口只留一个
+            if (primary != null && canon.equals(primary)) continue;
+            if (isDeniedPath(canon)) continue;
             fillSpace(v);
             out.add(v);
         }
@@ -161,7 +170,7 @@ public class UsbStorage {
                 }
                 continue;
             }
-            if (isDeniedPath(m.path)) continue;
+            if (isDeniedPath(canonical(new File(m.path)))) continue;
             // /mnt/media_rw/XXXX 一般应用读不到，对应可读路径是 /storage/XXXX
             if (m.path.startsWith("/mnt/media_rw/")) {
                 String name = m.path.substring("/mnt/media_rw/".length());
@@ -179,53 +188,81 @@ public class UsbStorage {
         for (String internal : INTERNAL_FS) {
             if (internal.equals(f)) return true;
         }
+        for (String pseudo : PSEUDO_FS) {
+            if (pseudo.equals(f)) return true;
+        }
+        return false;
+    }
+
+    /** 设备来源是否明确为可移动介质：vold 挂载、sd[a-z] 磁盘、mmcblk1+ 卡槽 */
+    private static boolean isRemovableDevice(String dev) {
+        if (dev == null || dev.isEmpty()) return false;
+        String d = dev.toLowerCase(Locale.ROOT);
+        if (d.startsWith("/dev/block/vold/")) return true;
+        String name = d.substring(d.lastIndexOf('/') + 1);
+        // sda/sdb/.../sdz 及分区 sda1（mmcblk0 是机内 eMMC，不算；mmcblk1 起是卡槽）
+        if (name.length() >= 3 && name.startsWith("sd")
+                && name.charAt(2) >= 'a' && name.charAt(2) <= 'z') {
+            return true;
+        }
+        if (name.startsWith("mmcblk") && name.length() > 6) {
+            char digit = name.charAt(6);
+            if (digit >= '1' && digit <= '9') return true;
+        }
         return false;
     }
 
     private static boolean isRemovableMount(Mount m) {
         String fs = m.fs == null ? "" : m.fs;
-        for (String internal : INTERNAL_FS) {
-            if (internal.equals(fs)) return false;
+        // 1) 伪文件系统永远不算
+        for (String pseudo : PSEUDO_FS) {
+            if (pseudo.equals(fs)) return false;
         }
+        // 2) 设备来源先行：vold/sd[a-z]/mmcblk1+ 上的 ext4 U 盘也要能识别
+        if (isRemovableDevice(m.dev)) return true;
+        // 3) 再看文件系统白名单
         for (String ok : REMOVABLE_FS) {
             if (ok.equals(fs)) return true;
         }
-        // fuse.exfat / fuse.ntfs / 厂商自定义的 fuse.xxx
         if (fs.startsWith("fuse.")) return true;
-        // vold 只会挂可移动介质（U 盘 / SD 卡）
-        if (m.dev != null && m.dev.startsWith("/dev/block/vold/")) return true;
-        // 有些 Mstar 固件把 U 盘挂成 ext4 但设备节点是 sda/sdb
-        String dev = m.dev == null ? "" : m.dev.toLowerCase(Locale.ROOT);
-        return dev.contains("/sda") || dev.contains("/sdb") || dev.contains("/sdc");
+        // 4) 内部文件系统且设备来源不明确：不算
+        return false;
     }
 
-    // ==================== StorageManager（API 24+） ====================
+    // ==================== StorageManager（API 24+，全反射） ====================
+    // 不直接引用 StorageVolume 类：API18 上类不存在，直接引用有 VerifyError 风险，
+    // 全部走反射，SDK<24 直接跳过。
 
     private static void fromStorageManager(Context ctx, Map<String, Volume> found) {
-        if (Build.VERSION.SDK_INT < 24) return;
+        if (Build.VERSION.SDK_INT < 24 || ctx == null) return;
         try {
-            StorageManager sm = (StorageManager) ctx.getSystemService(Context.STORAGE_SERVICE);
+            Object sm = ctx.getSystemService(Context.STORAGE_SERVICE);
             if (sm == null) return;
-            List<StorageVolume> vols = sm.getStorageVolumes();
-            for (StorageVolume sv : vols) {
-                boolean removable;
+            Method getVolumes = sm.getClass().getMethod("getStorageVolumes");
+            Object volsObj = getVolumes.invoke(sm);
+            if (!(volsObj instanceof List)) return;
+            for (Object sv : (List<?>) volsObj) {
+                if (sv == null) continue;
+                boolean removable = false;
                 try {
-                    removable = sv.isRemovable();
-                } catch (Throwable t) {
-                    removable = false;
+                    Object r = sv.getClass().getMethod("isRemovable").invoke(sv);
+                    removable = Boolean.TRUE.equals(r);
+                } catch (Throwable ignored) {
                 }
                 if (!removable) continue;
                 String state = null;
                 try {
-                    state = sv.getState();
+                    Object st = sv.getClass().getMethod("getState").invoke(sv);
+                    if (st instanceof String) state = (String) st;
                 } catch (Throwable ignored) {
                 }
-                if (state != null && !"mounted".equalsIgnoreCase(state)
-                        && !"MOUNTED".equalsIgnoreCase(state)) continue;
+                if (state != null && !"mounted".equalsIgnoreCase(state)) continue;
                 String path = volumePath(sv);
                 String desc = null;
                 try {
-                    desc = sv.getDescription(ctx);
+                    Object d = sv.getClass()
+                            .getMethod("getDescription", Context.class).invoke(sv, ctx);
+                    if (d instanceof String) desc = (String) d;
                 } catch (Throwable ignored) {
                 }
                 add(found, path, desc, "");
@@ -234,24 +271,23 @@ public class UsbStorage {
         }
     }
 
-    private static String volumePath(StorageVolume sv) {
+    private static String volumePath(Object sv) {
+        // API 30+：getDirectory()
         if (Build.VERSION.SDK_INT >= 30) {
             try {
-                File d = sv.getDirectory();
-                if (d != null) return d.getAbsolutePath();
+                Object d = sv.getClass().getMethod("getDirectory").invoke(sv);
+                if (d instanceof File) return ((File) d).getAbsolutePath();
             } catch (Throwable ignored) {
             }
         }
         // API 24~29 的隐藏 API：getPathFile() / getPath()
         try {
-            Method m = StorageVolume.class.getMethod("getPathFile");
-            Object o = m.invoke(sv);
+            Object o = sv.getClass().getMethod("getPathFile").invoke(sv);
             if (o instanceof File) return ((File) o).getAbsolutePath();
         } catch (Throwable ignored) {
         }
         try {
-            Method m = StorageVolume.class.getMethod("getPath");
-            Object o = m.invoke(sv);
+            Object o = sv.getClass().getMethod("getPath").invoke(sv);
             if (o instanceof String) return (String) o;
         } catch (Throwable ignored) {
         }
@@ -274,11 +310,13 @@ public class UsbStorage {
             if (name == null || name.isEmpty()) continue;
             if (!f.isDirectory()) continue;
             String abs = absolute(f);
-            if (isDeniedPath(abs)) continue;
+            String canon = canonical(f);
+            if (canon == null || isDeniedPath(canon)) continue;
             // 名字不像可移动介质，或者只是固件预留的空目录 —— 都不算 U 盘
             if (!looksLikeRemovable(name)) continue;
             if (!isDistinctFileSystem(abs, baseAbs)) continue;
             Mount m = mounts.get(abs);
+            if (m == null) m = mounts.get(canon);
             if (m != null && isInternalFs(m.fs)) continue;   // tmpfs 之类的假挂载点
             add(found, abs, null, m == null ? "" : m.fs);
         }
@@ -287,10 +325,11 @@ public class UsbStorage {
     private static boolean looksLikeRemovable(String name) {
         String n = name.toLowerCase(Locale.ROOT);
         if (n.matches("[0-9a-f]{4}-[0-9a-f]{4}")) return true;   // FAT 卷 UUID
-        return n.contains("usb") || n.contains("udisk") || n.contains("sda")
-                || n.contains("sdb") || n.contains("sdc") || n.contains("extsd")
+        if (n.length() >= 3 && n.startsWith("sd")
+                && n.charAt(2) >= 'a' && n.charAt(2) <= 'z') return true;
+        return n.contains("usb") || n.contains("udisk") || n.contains("extsd")
                 || n.contains("sdcard1") || n.contains("removable") || n.contains("exfat")
-                || n.contains("ntfs");
+                || n.contains("ntfs") || n.contains("mmcblk1");
     }
 
     /**
@@ -327,12 +366,15 @@ public class UsbStorage {
         if (path == null || path.isEmpty()) return;
         File f = new File(path);
         String abs = absolute(f);
-        if (isDeniedPath(abs)) return;
-        Volume v = found.get(abs);
+        String canon = canonical(f);
+        if (canon == null || isDeniedPath(canon)) return;
+        // 以 canonical 路径去重（/storage/XXXX 与 /mnt/media_rw/XXXX 是同一卷），
+        // 但保留先加入的可读路径作展示/访问路径
+        Volume v = found.get(canon);
         if (v == null) {
             v = new Volume();
             v.path = abs;
-            found.put(abs, v);
+            found.put(canon, v);
         }
         if (fs != null && !fs.isEmpty()) v.fs = fs;
         if (label != null && !label.trim().isEmpty()) {
@@ -366,7 +408,19 @@ public class UsbStorage {
     private static String primaryStorage() {
         try {
             File f = Environment.getExternalStorageDirectory();
-            return f == null ? null : absolute(f);
+            return f == null ? null : canonical(f);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** canonical 路径（解析符号链接与 ..），失败返回 null；尾斜杠去掉（根除外） */
+    private static String canonical(File f) {
+        try {
+            String p = f.getCanonicalPath();
+            if (p == null || p.isEmpty()) return null;
+            while (p.length() > 1 && p.endsWith("/")) p = p.substring(0, p.length() - 1);
+            return p;
         } catch (Throwable t) {
             return null;
         }

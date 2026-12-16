@@ -5,10 +5,8 @@ import android.content.pm.PackageInfo;
 import android.os.Build;
 import android.util.Log;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.RandomAccessFile;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -25,7 +23,7 @@ import java.util.Locale;
  *   - 私有目录 /data/data/<pkg>/files 不需要 WRITE_EXTERNAL_STORAGE（API 18 也成立），
  *     不像 getExternalFilesDir(null) 那样在没有存储权限时静默失败（v1.14 之前
  *     就是因为这个才「找不到 crash.log」）。
- *   - 每写一条立即 flush + fsync，进程被信号杀死也不会丢最后几步。
+ *   - 每写一条立即 flush（不 fsync，老电视上逐行 fsync 太慢）；崩溃/markEnd 时才 sync。
  *   - 上次会话没有正常收尾时，启动时把内容留档成 abnormal.log，并在主界面弹出，
  *     用户用手机拍屏即可反馈根因。
  */
@@ -38,6 +36,13 @@ public final class LogBus {
     private static final String FILE_CRASH = "crash.log";
 
     private static final int MAX_MEM_LINES = 500;
+    private static final long SESSION_MAX_BYTES = 512 * 1024L;
+    private static final long CRASH_MAX_BYTES = 256 * 1024L;
+    // 脱敏：URL 里的 userinfo 与 query（签名直链）不进日志
+    private static final java.util.regex.Pattern URL_USERINFO =
+            java.util.regex.Pattern.compile("(://)[^/@\\s]+@");
+    private static final java.util.regex.Pattern URL_QUERY =
+            java.util.regex.Pattern.compile("((?:https?|smb)://[^\\s?]+)\\?[^\\s]*");
 
     private static final ArrayList<String> memory = new ArrayList<String>();
     private static final SimpleDateFormat TS =
@@ -50,6 +55,9 @@ public final class LogBus {
 
     private static boolean previousAbnormal = false;
     private static String abnormalText = "";
+    /** 上一次会话（且仅上一次）是否有崩溃记录；旧 abnormal 留档不算 */
+    private static boolean previousSessionCrash = false;
+    private static long sessionBytes = 0;
 
     private LogBus() {
     }
@@ -63,11 +71,13 @@ public final class LogBus {
             crashFile = new File(dir, FILE_CRASH);
 
             // 判定上一次会话是否异常结束：最后一条不是 SESSION-END 就是没走完
+            trimCrashLog();
             String last = lastNonEmptyLine(sessionFile);
             if (last != null && !last.contains("SESSION-END")) {
                 previousAbnormal = true;
                 String candidate = readFile(sessionFile);
                 boolean candidateHasCrash = containsCrash(candidate);
+                previousSessionCrash = candidateHasCrash;
                 String old = abnormalFile.exists() ? readFile(abnormalFile) : "";
                 boolean oldHasCrash = containsCrash(old);
                 // 关键：真正的崩溃现场不要被后续「没有崩溃的一次异常退出」冲掉，
@@ -81,6 +91,7 @@ public final class LogBus {
             }
 
             out = new FileOutputStream(sessionFile, false);
+            sessionBytes = 0;
             mark("APP", "==== session start ====");
             mark("APP", "app=" + versionName(ctx)
                     + " android=" + Build.VERSION.RELEASE + "(API " + Build.VERSION.SDK_INT + ")"
@@ -99,38 +110,121 @@ public final class LogBus {
         return sessionFile;
     }
 
-    /** 上次会话里是否有真正的崩溃记录（[CRASH] 信号 / [FATAL] 异常） */
+    /** 上次会话里是否有真正的崩溃记录（只认上一次会话的新记录，旧留档不算） */
     public static synchronized boolean previousSessionHadCrash() {
-        return containsCrash(abnormalText);
+        return previousSessionCrash;
     }
 
-    public static synchronized void clearAbnormal() {
-        previousAbnormal = false;
-        abnormalText = "";
+    /**
+     * 自愈判定后消费掉崩溃标记并删旧 abnormal 留档，避免下次启动误触发；
+     * abnormalText 保留在内存，本次会话的诊断报告还能看现场。
+     */
+    public static synchronized boolean consumePreviousCrash() {
+        boolean r = previousSessionCrash;
+        previousSessionCrash = false;
         if (abnormalFile != null) {
             //noinspection ResultOfMethodCallIgnored
             abnormalFile.delete();
         }
+        return r;
     }
 
-    /** 记一条日志：内存 + 文件（立即落盘） */
+    /** 清空全部日志（session/abnormal/crash 及轮转文件），内存也清 */
+    public static synchronized void clearAbnormal() {
+        previousAbnormal = false;
+        previousSessionCrash = false;
+        abnormalText = "";
+        memory.clear();
+        try {
+            if (out != null) { out.close(); out = null; }
+        } catch (Throwable ignored) {
+        }
+        deleteQuietly(abnormalFile);
+        deleteQuietly(crashFile);
+        deleteQuietly(sessionFile);
+        if (sessionFile != null) {
+            deleteQuietly(new File(sessionFile.getParentFile(), FILE_SESSION + ".1"));
+            try {
+                out = new FileOutputStream(sessionFile, false);
+                sessionBytes = 0;
+            } catch (Throwable ignored) {
+            }
+        }
+        mark("APP", "==== logs cleared, session continues ====");
+    }
+
+    private static void deleteQuietly(File f) {
+        if (f != null) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
+    }
+
+    /** 日志脱敏：去掉 URL userinfo 与 query（签名参数） */
+    static String sanitize(String msg) {
+        if (msg == null) return "";
+        String r = URL_USERINFO.matcher(msg).replaceAll("$1***@");
+        r = URL_QUERY.matcher(r).replaceAll("$1?***");
+        return r;
+    }
+
+    /** crash.log 封顶：超过上限只留尾部一半 */
+    public static synchronized void trimCrashLog() {
+        try {
+            if (crashFile == null || !crashFile.exists()) return;
+            if (crashFile.length() <= CRASH_MAX_BYTES) return;
+            String tail = readFile(crashFile); // readFile 只读尾部 64KB
+            FileOutputStream o = new FileOutputStream(crashFile, false);
+            try {
+                o.write(tail.getBytes("UTF-8"));
+                o.flush();
+            } finally {
+                o.close();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 记一条日志：内存 + 文件（flush 落盘；FATAL/CRASH 才 fsync） */
     public static void mark(String tag, String msg) {
-        String line;
         synchronized (LogBus.class) {
-            line = TS.format(new Date()) + " [" + tag + "] " + msg;
+            String line = TS.format(new Date()) + " [" + tag + "] " + sanitize(msg);
             memory.add(line);
             while (memory.size() > MAX_MEM_LINES) memory.remove(0);
             Log.i(TAG, line);
-            try {
-                if (out == null) {
-                    // 没有 init（比如被系统直接拉起的子进程）时不要静默丢日志
-                    return;
-                }
-                out.write((line + "\n").getBytes("UTF-8"));
-                out.flush();
-                out.getFD().sync();
-            } catch (Throwable ignored) {
+            writeLineLocked(line, "FATAL".equals(tag) || "CRASH".equals(tag));
+        }
+    }
+
+    /** 调用方须持有 LogBus.class 锁 */
+    private static void writeLineLocked(String line, boolean sync) {
+        try {
+            if (out == null) return;
+            byte[] bytes = (line + "\n").getBytes("UTF-8");
+            if (sessionBytes + bytes.length > SESSION_MAX_BYTES) rotateSessionLocked();
+            if (out == null) return;
+            out.write(bytes);
+            out.flush();
+            sessionBytes += bytes.length;
+            if (sync) out.getFD().sync();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** session.log 超过 512KB 轮转到 session.log.1（只留一份） */
+    private static void rotateSessionLocked() {
+        try {
+            if (out != null) { out.close(); out = null; }
+            if (sessionFile != null) {
+                File old = new File(sessionFile.getParentFile(), FILE_SESSION + ".1");
+                //noinspection ResultOfMethodCallIgnored
+                old.delete();
+                //noinspection ResultOfMethodCallIgnored
+                sessionFile.renameTo(old);
+                out = new FileOutputStream(sessionFile, false);
+                sessionBytes = 0;
             }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -138,6 +232,8 @@ public final class LogBus {
         mark("APP", "SESSION-END");
         try {
             if (out != null) {
+                out.flush();
+                out.getFD().sync();
                 out.close();
                 out = null;
             }
@@ -168,17 +264,17 @@ public final class LogBus {
         if (previousAbnormal && !abnormalText.isEmpty()) {
             String crash = extractCrash(abnormalText);
             if (!crash.isEmpty()) {
-                sb.append("\n==== native 崩溃现场（关键！） ====\n");
+                sb.append("\n==== 崩溃现场（Java 异常 / native 信号，关键！） ====\n");
                 sb.append(crash).append('\n');
             }
             sb.append("\n==== 上次异常退出的日志（尾部，已去掉 MAP 噪音） ====\n");
-            sb.append(tailText(stripMaps(abnormalText), 30));
+            sb.append(tailText(stripMaps(sanitize(abnormalText)), 30));
         }
         if (crashFile != null && crashFile.exists()) {
             String c = readFile(crashFile);
             if (c != null && !c.trim().isEmpty()) {
-                sb.append("\n==== native 崩溃记录 ====\n");
-                sb.append(tailText(c, 20));
+                sb.append("\n==== 崩溃记录（Java 异常栈） ====\n");
+                sb.append(tailText(sanitize(c), 20));
             }
         }
         sb.append("\n==== 本次会话日志（尾部） ====\n");
@@ -248,21 +344,30 @@ public final class LogBus {
         }
     }
 
+    /** 只读文件尾部找最后一行非空行，不全文件扫描（日志大了启动不卡） */
     private static String lastNonEmptyLine(File f) {
         if (f == null || !f.exists()) return null;
-        String last = null;
-        BufferedReader br = null;
+        RandomAccessFile raf = null;
         try {
-            br = new BufferedReader(new FileReader(f));
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (!line.trim().isEmpty()) last = line;
+            raf = new RandomAccessFile(f, "r");
+            long len = raf.length();
+            int readLen = (int) Math.min(len, 8192);
+            if (readLen <= 0) return null;
+            byte[] buf = new byte[readLen];
+            raf.seek(len - readLen);
+            raf.readFully(buf);
+            String text = new String(buf, "UTF-8");
+            String[] lines = text.split("\n");
+            for (int i = lines.length - 1; i >= 0; i--) {
+                String line = lines[i].trim();
+                if (!line.isEmpty()) return line;
             }
+            return null;
         } catch (Throwable ignored) {
+            return null;
         } finally {
-            closeQuietly(br);
+            closeQuietly(raf);
         }
-        return last;
     }
 
     static String readFile(File f) {

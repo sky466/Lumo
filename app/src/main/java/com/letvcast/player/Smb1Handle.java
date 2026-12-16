@@ -11,26 +11,28 @@ public class Smb1Handle implements SmbHandle {
 
     private final SmbRandomAccessFile raf;
     private final long size;
+    private boolean closed;
 
     public Smb1Handle(SmbRandomAccessFile raf, long size) {
         this.raf = raf;
-        this.size = size;
+        this.size = Math.max(0, size);
     }
 
     @Override
-    public int read(byte[] buf, int off, int len) throws IOException {
-        if (len <= 0) return 0;
-        try {
-            int n = raf.read(buf, off, len);
-            return n <= 0 ? -1 : n;
-        } catch (IOException e) {
-            throw e;
+    public synchronized int read(byte[] buf, int off, int len) throws IOException {
+        if (closed) throw new IOException("文件已关闭");
+        if (buf == null || off < 0 || len < 0 || off + len > buf.length) {
+            throw new IndexOutOfBoundsException("read 范围不合法");
         }
+        if (len == 0) return 0;
+        int n = raf.read(buf, off, len);
+        return n <= 0 ? -1 : n;
     }
 
     @Override
-    public void seek(long pos) throws IOException {
-        raf.seek(pos);
+    public synchronized void seek(long pos) throws IOException {
+        if (closed) throw new IOException("文件已关闭");
+        raf.seek(Math.max(0, pos));
     }
 
     @Override
@@ -39,7 +41,9 @@ public class Smb1Handle implements SmbHandle {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (closed) return;
+        closed = true;
         try {
             raf.close();
         } catch (Throwable ignored) {

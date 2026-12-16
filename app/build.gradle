@@ -1,7 +1,7 @@
 apply plugin: 'com.android.application'
 
 // 签名信息从 keystore.properties 读取（该文件不进版本库，见 keystore.properties.example）。
-// 没有这个文件时 release 包是不签名的，仍然可以编译，方便 CI 和只想看代码的人。
+// 没有这个文件时 release 构建默认失败（防误发未签名包）；CI 显式带 -PallowUnsignedRelease 放行。
 def keystorePropsFile = rootProject.file('keystore.properties')
 def hasKeystore = keystorePropsFile.exists()
 def keystoreProps = new Properties()
@@ -15,14 +15,14 @@ android {
 
     defaultConfig {
         applicationId "com.letvcast.player"
-        minSdk 17
+        minSdk 18
         targetSdk 34
-        versionCode 150
-        versionName "1.50"
+        versionCode 152
+        versionName "1.52"
 
         ndk {
             // 老电视（乐视 X50 Air 等）都是 ARM 32 位芯片，只保留 armeabi-v7a，
-            // APK 从 40MB+ 降到 19MB。要在 arm64 设备上单独调试，把下面这行改成
+            // 要在 arm64 设备上单独调试，把下面这行改成
             // abiFilters 'arm64-v8a' 即可（注意 ijkplayer 的 .so 只有 32 位）。
             abiFilters 'armeabi-v7a'
         }
@@ -48,10 +48,7 @@ android {
             }
         }
         debug {
-            // 调试包也复用同一个签名：老电视上覆盖安装不会因为签名不一致被拒
-            if (hasKeystore) {
-                signingConfig signingConfigs.release
-            }
+            // debug 用独立调试签名，不复用 release 密钥（误发 debug 包不等于正式包）
         }
     }
 
@@ -60,14 +57,12 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
 
-    packagingOptions {
-        exclude 'META-INF/LICENSE'
-        exclude 'META-INF/NOTICE'
-    }
-
+    // 不排除 META-INF/LICENSE/NOTICE：LGPL 组件的许可证文本要随 APK 分发
     lint {
-        abortOnError false
-        checkReleaseBuilds false
+        abortOnError true
+        checkReleaseBuilds true
+        // 只查 NewApi：minSdk 18 上用了新 API 直接构建失败（如旧版排序崩溃）
+        checkOnly 'NewApi'
     }
 }
 
@@ -81,4 +76,14 @@ dependencies {
     // 所以直接用官方原始 .so，不需要 shim 库，也不需要改 DT_NEEDED。
     implementation 'tv.danmaku.ijk.media:ijkplayer-java:0.8.8'
     implementation 'tv.danmaku.ijk.media:ijkplayer-armv7a:0.8.8'
+}
+
+// release 无签名时默认构建失败；CI 产未签名包须显式 -PallowUnsignedRelease
+gradle.taskGraph.whenReady { graph ->
+    def releaseTasks = ['assembleRelease', 'bundleRelease', 'packageRelease']
+    if (!hasKeystore && !project.hasProperty('allowUnsignedRelease')
+            && graph.allTasks.any { releaseTasks.contains(it.name) }) {
+        throw new GradleException(
+                'release 无签名：请配置 keystore.properties，或显式 -PallowUnsignedRelease 产未签名包')
+    }
 }

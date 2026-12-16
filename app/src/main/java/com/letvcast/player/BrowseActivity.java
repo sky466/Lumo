@@ -5,7 +5,6 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
-import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -14,7 +13,6 @@ import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -62,6 +60,80 @@ public class BrowseActivity extends Activity {
     private TextView searchView;
     private boolean searching = false;
     private String searchKeyword = "";
+    /** 搜索来源目录与结果快照：进子目录后返回能恢复搜索列表 */
+    private String searchSourcePath = "";
+    private List<FileItem> searchSnapshot = null;
+    private String searchChildPath = null;
+    /** 目录内存缓存（进程级）：进文件夹/返回上级先秒显缓存，后台再刷新（SWR） */
+    private static class DirCacheEntry {
+        List<FileItem> items;
+        long at;
+    }
+    private static final java.util.LinkedHashMap<String, DirCacheEntry> DIR_CACHE =
+            new java.util.LinkedHashMap<String, DirCacheEntry>(64, 0.75f, true);
+    private static final int DIR_CACHE_MAX = 64;
+
+    private String cacheKey(String path) {
+        return mode + "|" + host + "|" + share + "|" + user + "|" + (path == null ? "" : path);
+    }
+
+    private List<FileItem> cacheGet(String path) {
+        synchronized (DIR_CACHE) {
+            DirCacheEntry e = DIR_CACHE.get(cacheKey(path));
+            return e == null ? null : new ArrayList<FileItem>(e.items);
+        }
+    }
+
+    private void cachePut(String path, List<FileItem> list) {
+        if (list == null) return;
+        synchronized (DIR_CACHE) {
+            DirCacheEntry e = new DirCacheEntry();
+            e.items = new ArrayList<FileItem>(list);
+            e.at = System.currentTimeMillis();
+            DIR_CACHE.put(cacheKey(path), e);
+            while (DIR_CACHE.size() > DIR_CACHE_MAX) {
+                java.util.Iterator<String> it = DIR_CACHE.keySet().iterator();
+                if (!it.hasNext()) break;
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    private static boolean sameItems(List<FileItem> a, List<FileItem> b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            FileItem x = a.get(i), y = b.get(i);
+            if (x.isDirectory != y.isDirectory || x.size != y.size) return false;
+            if (!eqStr(x.name, y.name) || !eqStr(x.path, y.path)
+                    || !eqStr(x.modified, y.modified)) return false;
+        }
+        return true;
+    }
+
+    private static boolean eqStr(String a, String b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
+    /** 本地路径 canonical 化（解析符号链接/..），失败退回 absolute */
+    private static String canonical(String path) {
+        if (path == null) return "";
+        try {
+            return new java.io.File(path).getCanonicalPath();
+        } catch (Throwable t) {
+            return new java.io.File(path).getAbsolutePath();
+        }
+    }
+
+    /** canonical 后是否在卷根内（按路径段判断，/mnt/usb2 不冒充 /mnt/usb） */
+    private boolean isUnderLocalRoot(String path) {
+        if (mode != 2) return true;
+        if (localRoot == null || localRoot.isEmpty()) return false;
+        String root = canonical(localRoot);
+        String p = canonical(path);
+        return p.equals(root) || p.startsWith(root + "/");
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -111,7 +183,9 @@ public class BrowseActivity extends Activity {
             if (localRoot == null) localRoot = "";
             localLabel = getIntent().getStringExtra("local_label");
             if (localLabel == null || localLabel.isEmpty()) localLabel = "U 盘";
-            if (currentPath.isEmpty() || (!localRoot.isEmpty() && !currentPath.startsWith(localRoot))) {
+            localRoot = canonical(localRoot);
+            currentPath = canonical(currentPath);
+            if (currentPath.isEmpty() || !isUnderLocalRoot(currentPath)) {
                 currentPath = localRoot;
             }
             LogBus.mark("BROWSE", "local root=" + localRoot + " path=" + currentPath);
@@ -157,13 +231,31 @@ public class BrowseActivity extends Activity {
         loadDir(currentPath);
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+    }
+
     private void onItemClick(FileItem item, int position) {
         if (item.isDirectory) {
+            if (mode == 2 && !isUnderLocalRoot(item.path)) {
+                Toast.makeText(this, "该目录在 U 盘之外，已拒绝打开", Toast.LENGTH_SHORT).show();
+                return;
+            }
             // 记住当前目录停在哪个文件夹上、第几行、离列表顶部多少像素，
             // 返回时原样还原（搜索结果的行号不算，那是另一个列表）
-            if (!searching) rememberRow(position);
+            if (!searching) {
+                rememberRow(position);
+            } else {
+                // 从搜索结果进子目录：存快照，返回时恢复搜索列表
+                searchSnapshot = new ArrayList<FileItem>(items);
+                searchChildPath = item.path;
+                searching = false;
+            }
             // item.path 已经是服务端返回的正确相对路径，直接用，避免手动拼接出错
             loadDir(item.path);
+        } else if (mode == 2 && !isUnderLocalRoot(item.path)) {
+            Toast.makeText(this, "该文件在 U 盘之外，已拒绝打开", Toast.LENGTH_SHORT).show();
         } else if (isVideo(item.name)) {
             playVideo(item);
         } else if (isImage(item.name)) {
@@ -175,25 +267,47 @@ public class BrowseActivity extends Activity {
 
     /** 排序：文件夹永远在前，其余按用户选择（名称/日期/大小，升降序） */
     private void sortItems(List<FileItem> list) {
+        if (list == null || list.size() < 2) return;
         final int key = Config.getSortKey(this);
         final boolean desc = Config.isSortDesc(this);
+        // decorate-sort：小写名/日期每项只算一次，比较器里不再反复解析（大目录卡顿源头之一）
+        final java.util.HashMap<FileItem, String> nameKeys =
+                new java.util.HashMap<FileItem, String>();
+        final java.util.HashMap<FileItem, Long> dateKeys =
+                new java.util.HashMap<FileItem, Long>();
+        for (FileItem f : list) {
+            if (key == Config.SORT_DATE) {
+                dateKeys.put(f, parseDate(f.modified));
+            } else if (key != Config.SORT_SIZE) {
+                nameKeys.put(f, f.name == null ? "" : f.name.toLowerCase(java.util.Locale.ROOT));
+            }
+        }
         java.util.Collections.sort(list, new java.util.Comparator<FileItem>() {
             @Override
             public int compare(FileItem a, FileItem b) {
                 if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
                 int r;
                 if (key == Config.SORT_DATE) {
-                    r = Long.compare(parseDate(a.modified), parseDate(b.modified));
+                    r = compareLong(dateKeys.get(a), dateKeys.get(b));
                 } else if (key == Config.SORT_SIZE) {
-                    r = Long.compare(a.size, b.size);
+                    r = compareLong(a.size, b.size);
                 } else {
-                    String na = a.name == null ? "" : a.name.toLowerCase(java.util.Locale.ROOT);
-                    String nb = b.name == null ? "" : b.name.toLowerCase(java.util.Locale.ROOT);
-                    r = na.compareTo(nb);
+                    String na = nameKeys.get(a);
+                    String nb = nameKeys.get(b);
+                    r = (na == null ? "" : na).compareTo(nb == null ? "" : nb);
                 }
                 return desc ? -r : r;
             }
         });
+    }
+
+    /** 长整型比较手写：库里的现成方法是 API19 才有的，老电视 API18 会崩 */
+    private static int compareLong(long a, long b) {
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+
+    private static int compareLong(Long a, Long b) {
+        return compareLong(a == null ? 0L : a.longValue(), b == null ? 0L : b.longValue());
     }
 
     /** 解析日期字符串（WebDAV 是 RFC1123，SMB 常见 yyyy-MM-dd HH:mm），解析不了给 0 */
@@ -282,8 +396,10 @@ public class BrowseActivity extends Activity {
             public void onClick(View v) {
                 searching = false;
                 searchKeyword = "";
+                searchSnapshot = null;
+                searchChildPath = null;
                 dialog.dismiss();
-                loadDir(currentPath);
+                loadDir(searchSourcePath == null ? currentPath : searchSourcePath);
             }
         });
         TextView cancel = Ui.ghost(this, "取消");
@@ -306,6 +422,7 @@ public class BrowseActivity extends Activity {
 
     /** 递归搜索当前目录（最多 4 层 / 500 个条目，避免把网盘刷爆） */
     private void doSearch(final String keyword) {
+        if (!searching) searchSourcePath = currentPath == null ? "" : currentPath;
         searching = true;
         emptyView.setText("搜索中…");
         emptyView.setVisibility(View.VISIBLE);
@@ -324,14 +441,19 @@ public class BrowseActivity extends Activity {
                     while (!queue.isEmpty() && scanned < 500 && found.size() < 200) {
                         String dir = queue.poll();
                         int d = depth.containsKey(dir) ? depth.get(dir) : 0;
-                        List<FileItem> list = listDir(dir);
+                        List<FileItem> list = cacheGet(dir);
+                        if (list == null) {
+                            list = listDir(dir);
+                            if (list != null) cachePut(dir, list);
+                        }
                         if (list == null) continue;
                         for (FileItem f : list) {
                             scanned++;
                             if (f.name != null && f.name.toLowerCase(java.util.Locale.ROOT).contains(kw)) {
                                 found.add(f);
                             }
-                            if (f.isDirectory && d < 3) {
+                            if (f.isDirectory && d < 3
+                                    && (mode != 2 || isUnderLocalRoot(f.path))) {
                                 queue.add(f.path);
                                 depth.put(f.path, d + 1);
                             }
@@ -371,10 +493,20 @@ public class BrowseActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        loadRequestId++; // 取消在途目录/搜索回调
+        try {
+        } catch (Throwable ignored) {
+        }
         // 释放 SMB 会话（SMB2 是一条长连接，别等 GC）
         if (smbClient != null) {
             try {
                 smbClient.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (webdavClient != null) {
+            try {
+                webdavClient.close();
             } catch (Throwable ignored) {
             }
         }
@@ -392,7 +524,7 @@ public class BrowseActivity extends Activity {
     private String displayPath(String path) {
         if (mode != 2) return (path == null || path.isEmpty()) ? "/" : path;
         if (path == null || path.isEmpty()) return localLabel;
-        if (!localRoot.isEmpty() && path.startsWith(localRoot)) {
+        if (!localRoot.isEmpty() && (path.equals(localRoot) || path.startsWith(localRoot + "/"))) {
             String rel = path.substring(localRoot.length());
             if (rel.isEmpty()) return localLabel;
             return localLabel + rel;
@@ -458,32 +590,76 @@ public class BrowseActivity extends Activity {
         }
     }
 
+    /**
+     * 加载目录（stale-while-revalidate）：
+     * 有缓存先立即显示缓存（进文件夹/返回上级不卡），后台刷新回来数据变了才更新且不打乱选中行；
+     * 无缓存显示加载中；失败回滚到上一目录（有缓存则保留缓存并提示刷新失败）。
+     */
     private void loadDir(final String path) {
-        currentPath = path;
-        pathView.setText(displayPath(path));
-        emptyView.setVisibility(View.GONE);
+        final String prevPath = currentPath;
+        final List<FileItem> prevItems = items;
+        final String target = (mode == 2) ? canonical(path) : path;
+        if (mode == 2 && !isUnderLocalRoot(target)) {
+            Toast.makeText(this, "该目录在 U 盘之外，已拒绝打开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        currentPath = target;
+        final List<FileItem> cached = cacheGet(target);
+        final boolean hasCache = cached != null;
+        if (hasCache) {
+            sortItems(cached);
+            items = cached;
+            adapter.notifyDataSetChanged();
+            restoreSelection(target);
+            emptyView.setVisibility(cached.isEmpty() ? View.VISIBLE : View.GONE);
+            if (cached.isEmpty()) emptyView.setText(R.string.empty_dir);
+            pathView.setText(displayPath(target) + "  ·  刷新中…");
+        } else {
+            items = new ArrayList<FileItem>();
+            adapter.notifyDataSetChanged();
+            pathView.setText(displayPath(target));
+            emptyView.setText("加载中…");
+            emptyView.setVisibility(View.VISIBLE);
+        }
 
         final int requestId = ++loadRequestId;
-
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    final List<FileItem> result = listDir(path);
-                    if (result != null) sortItems(result);
+                    List<FileItem> raw = listDir(target);
+                    final List<FileItem> result = raw == null
+                            ? new ArrayList<FileItem>() : raw;
+                    sortItems(result);
+                    cachePut(target, result);
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            // 丢弃过期请求的结果，避免快速切换目录时列表与路径不一致
                             if (requestId != loadRequestId || isFinishing()) return;
-                            items = result;
-                            adapter.notifyDataSetChanged();
-                            // 换目录后恢复该目录上次停留的行（新目录则第一行），
-                            // 以前固定 setSelection(0)，返回上级会直接跳回顶部
-                            restoreSelection(path);
+                            pathView.setText(displayPath(target));
+                            if (hasCache && sameItems(items, result)) {
+                                return; // 数据没变，不重刷列表、不打乱选中行
+                            }
+                            if (hasCache) {
+                                // 保留当前选中行/滚动位置再换数据
+                                int sel = listView.getSelectedItemPosition();
+                                int first = listView.getFirstVisiblePosition();
+                                View row = listView.getChildAt(sel - first);
+                                int off = row == null ? 0
+                                        : row.getTop() - listView.getPaddingTop();
+                                items = result;
+                                adapter.notifyDataSetChanged();
+                                applySelection(sel < 0 ? first : sel, off);
+                            } else {
+                                items = result;
+                                adapter.notifyDataSetChanged();
+                                restoreSelection(target);
+                            }
                             if (result.isEmpty()) {
                                 emptyView.setText(R.string.empty_dir);
                                 emptyView.setVisibility(View.VISIBLE);
+                            } else {
+                                emptyView.setVisibility(View.GONE);
                             }
                         }
                     });
@@ -492,8 +668,26 @@ public class BrowseActivity extends Activity {
                         @Override
                         public void run() {
                             if (requestId != loadRequestId || isFinishing()) return;
-                            emptyView.setText("加载失败：" + e.getMessage());
-                            emptyView.setVisibility(View.VISIBLE);
+                            if (hasCache) {
+                                pathView.setText(displayPath(target) + "  ·  刷新失败，显示缓存");
+                                Toast.makeText(BrowseActivity.this,
+                                        "刷新失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            // 回滚：路径与列表一起回到上一目录，不留错位状态
+                            currentPath = prevPath;
+                            items = prevItems == null
+                                    ? new ArrayList<FileItem>() : prevItems;
+                            adapter.notifyDataSetChanged();
+                            pathView.setText(displayPath(prevPath));
+                            if (items.isEmpty()) {
+                                emptyView.setText("加载失败：" + e.getMessage());
+                                emptyView.setVisibility(View.VISIBLE);
+                            } else {
+                                emptyView.setVisibility(View.GONE);
+                                Toast.makeText(BrowseActivity.this,
+                                        "加载失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                            }
                         }
                     });
                 }
@@ -517,17 +711,37 @@ public class BrowseActivity extends Activity {
         finish();
     }
 
+    /** 从搜索结果进的子目录返回时恢复搜索列表；恢复了返回 true */
+    private boolean restoreSearchIfNeeded() {
+        if (searchSnapshot == null || searchChildPath == null) return false;
+        if (!eqStr(currentPath, searchChildPath)
+                && !(mode == 2 && eqStr(canonical(currentPath), canonical(searchChildPath)))) {
+            return false;
+        }
+        searching = true;
+        items = searchSnapshot;
+        searchSnapshot = null;
+        searchChildPath = null;
+        adapter.notifyDataSetChanged();
+        listView.setSelection(0);
+        pathView.setText("搜索：" + searchKeyword + "  (" + items.size() + " 项)");
+        emptyView.setVisibility(items.isEmpty() ? View.VISIBLE : View.GONE);
+        if (items.isEmpty()) emptyView.setText("没有找到匹配的文件");
+        return true;
+    }
+
     private void goParent() {
+        if (restoreSearchIfNeeded()) return;
         if (mode == 2) {
             // 本地模式：到卷根就回主界面，不再往上爬到整个文件系统
-            if (currentPath == null || currentPath.equals(localRoot)
-                    || localRoot.isEmpty() || !currentPath.startsWith(localRoot)) {
+            String cur = canonical(currentPath);
+            if (cur.equals(canonical(localRoot)) || !isUnderLocalRoot(cur)) {
                 goHome();
                 return;
             }
-            int cut = currentPath.lastIndexOf('/');
-            String parent = cut > 0 ? currentPath.substring(0, cut) : localRoot;
-            if (parent.length() < localRoot.length()) parent = localRoot;
+            int cut = cur.lastIndexOf('/');
+            String parent = cut > 0 ? cur.substring(0, cut) : localRoot;
+            if (!isUnderLocalRoot(parent)) parent = localRoot;
             loadDir(parent);
             return;
         }
@@ -573,7 +787,7 @@ public class BrowseActivity extends Activity {
             intent.putExtra("mode", mode);
             intent.putExtra("user", user);
             intent.putExtra("pass", pass);
-            intent.putExtra("folder", currentPath == null ? "" : currentPath);
+            intent.putExtra("folder", folderOf(item));
             intent.putExtra("host", host);
             intent.putExtra("share", share);
             ArrayList<String> subNames = new ArrayList<>();
@@ -593,6 +807,16 @@ public class BrowseActivity extends Activity {
         } catch (Exception e) {
             Toast.makeText(this, "无法播放：" + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** 字幕/片头片尾按文件所在文件夹算：搜索结果里用文件自己的父目录，不用当前路径 */
+    private String folderOf(FileItem item) {
+        if (!searching && searchSnapshot == null) {
+            return currentPath == null ? "" : currentPath;
+        }
+        String p = item == null ? "" : (item.path == null ? "" : item.path);
+        int idx = p.lastIndexOf('/');
+        return idx > 0 ? p.substring(0, idx) : "";
     }
 
     private void viewImage(FileItem item) {
@@ -640,7 +864,9 @@ public class BrowseActivity extends Activity {
         if (searching) {
             searching = false;
             searchKeyword = "";
-            loadDir(currentPath);
+            searchSnapshot = null;
+            searchChildPath = null;
+            loadDir(searchSourcePath == null ? currentPath : searchSourcePath);
             return;
         }
         goParent();
@@ -685,16 +911,6 @@ public class BrowseActivity extends Activity {
                 badge.setFocusable(false);
                 badge.setClickable(false);
 
-                android.widget.FrameLayout thumbBox = new android.widget.FrameLayout(BrowseActivity.this);
-                ImageView thumb = new ImageView(BrowseActivity.this);
-                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                thumb.setVisibility(View.GONE);
-                thumb.setFocusable(false);
-                thumb.setClickable(false);
-                thumbBox.addView(badge, new android.widget.FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                thumbBox.addView(thumb, new android.widget.FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
                 LinearLayout textCol = new LinearLayout(BrowseActivity.this);
                 textCol.setOrientation(LinearLayout.VERTICAL);
@@ -733,13 +949,12 @@ public class BrowseActivity extends Activity {
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 arrowLp.leftMargin = dp(10);
 
-                row.addView(thumbBox, new LinearLayout.LayoutParams(dp(72), dp(40)));
+                row.addView(badge, new LinearLayout.LayoutParams(dp(72), dp(40)));
                 row.addView(textCol, colLp);
                 row.addView(arrow, arrowLp);
 
                 holder = new ViewHolder();
                 holder.badge = badge;
-                holder.thumb = thumb;
                 holder.name = name;
                 holder.meta = meta;
                 holder.arrow = arrow;
@@ -773,43 +988,8 @@ public class BrowseActivity extends Activity {
             }
             holder.name.setText(item.name);
 
-            // 缩略图：目录不取；视频取首帧、图片取小图，异步 + 缓存
-            final String key = thumbKey(item);
-            holder.thumb.setTag(key);
-            holder.thumb.setImageBitmap(null);
-            holder.thumb.setVisibility(View.GONE);
             holder.badge.setVisibility(View.VISIBLE);
-            if (Config.getThumbs(BrowseActivity.this) && !item.isDirectory
-                    && (isVideo(item.name) || isImage(item.name))) {
-                Bitmap cached = ThumbCache.peek(key);
-                if (cached != null) {
-                    showThumb(holder, cached);
-                } else {
-                    ThumbCache.request(key, item, mode, host, share, user, pass,
-                            new ThumbCache.Callback() {
-                                @Override
-                                public void onThumb(String k, final Bitmap bmp) {
-                                    runOnUiThread(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            // 行可能已被复用，用 tag 确认还是同一项
-                                            if (k.equals(holder.thumb.getTag())) {
-                                                showThumb(holder, bmp);
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-                }
-            }
             return convertView;
-        }
-
-        private void showThumb(ViewHolder holder, Bitmap bmp) {
-            if (bmp == null) return;
-            holder.thumb.setImageBitmap(bmp);
-            holder.thumb.setVisibility(View.VISIBLE);
-            holder.badge.setVisibility(View.GONE);
         }
 
         private String timeSuffix(String modified) {
@@ -826,15 +1006,9 @@ public class BrowseActivity extends Activity {
 
     private static class ViewHolder {
         TextView badge;
-        ImageView thumb;
         TextView name;
         TextView meta;
         TextView arrow;
-    }
-
-    /** 缩略图缓存键：目录 + 文件名（同一文件在 SMB/WebDAV/本地各不相同） */
-    private String thumbKey(FileItem item) {
-        return mode + "|" + host + "|" + share + "|" + item.path + "|" + item.size;
     }
 
     private int dp(int v) {

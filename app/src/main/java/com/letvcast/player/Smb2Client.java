@@ -11,7 +11,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Random;
+import java.security.SecureRandom;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -58,6 +58,14 @@ public class Smb2Client {
     private static final int STATUS_MORE_PROCESSING_REQUIRED = 0xC0000016;
     private static final int STATUS_BUFFER_OVERFLOW = 0x80000005;
     private static final int STATUS_NO_MORE_FILES = 0x80000006;
+    private static final int STATUS_PENDING = 0x00000103;
+    private static final int STATUS_NOT_SUPPORTED = 0xC00000BB;
+    private static final int STATUS_NOT_A_DIRECTORY = 0xC0000103;
+    private static final int STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034;
+    private static final int STATUS_OBJECT_PATH_NOT_FOUND = 0xC000003A;
+    private static final int DIALECT_SMB1_ONLY = 0x02FF;
+    /** 会话密钥/挑战只能用密码学随机源，普通伪随机可预测 */
+    private static final SecureRandom RNG = new SecureRandom();
 
     /* ---------------- 访问掩码 ---------------- */
     private static final int FILE_READ_DATA = 0x00000001;
@@ -111,7 +119,7 @@ public class Smb2Client {
     private int maxTransactSize = 65536;
 
     /** 签名/加密用的会话密钥（SMB2.1 直接当签名密钥，SMB3 需要先 KDF 派生） */
-    private byte[] signingKey;
+    private volatile byte[] signingKey;
     private boolean signing;
 
     private final byte[] clientGuid = new byte[16];
@@ -179,7 +187,7 @@ public class Smb2Client {
                 this.domain = "";
             }
         }
-        new Random().nextBytes(clientGuid);
+        RNG.nextBytes(clientGuid);
     }
 
     /* ============================================================
@@ -233,6 +241,7 @@ public class Smb2Client {
             int cls = FILE_ID_BOTH_DIRECTORY_INFORMATION;
             int nameOff = 104;
             boolean first = true;
+            int emptyRounds = 0;
             while (true) {
                 byte[] resp;
                 if (first) {
@@ -253,13 +262,24 @@ public class Smb2Client {
                     resp = queryDirectory(fid, false, cls);
                 }
                 if (resp == null) break;
+                int before = items.size();
                 parseDirEntries(resp, path, items, nameOff);
+                if (items.size() == before) {
+                    // 服务器持续回空响应又不给 NO_MORE_FILES：不能无限循环
+                    if (++emptyRounds > 3) throw new IOException("列目录无进展：服务器持续返回空响应");
+                } else {
+                    emptyRounds = 0;
+                }
                 if (bodyLength(resp) <= 8) break;
                 int st = statusOf(resp);
                 if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) break;
             }
         } finally {
-            closeFile(fid);
+            try {
+                closeFile(fid);
+            } catch (Throwable ignored) {
+                // 关句柄失败不能掩盖列目录本身的异常
+            }
         }
         return items;
     }
@@ -270,19 +290,37 @@ public class Smb2Client {
         try {
             return le64(resp, 64 + 48);
         } finally {
-            closeFile(fileIdOf(resp));
+            try {
+                closeFile(fileIdOf(resp));
+            } catch (Throwable ignored) {
+            }
         }
     }
 
     /** 判断路径是不是目录 */
     public boolean isDirectory(String path) throws IOException {
-        byte[] resp = createRequest(path, true);
-        int status = statusOf(resp);
-        if (status == STATUS_SUCCESS) {
-            closeFile(fileIdOf(resp));
-            return true;
+        byte[] resp;
+        try {
+            resp = createRequest(path, true);
+        } catch (Smb2Exception e) {
+            if (e.status == STATUS_NOT_A_DIRECTORY
+                    || e.status == STATUS_OBJECT_NAME_NOT_FOUND
+                    || e.status == STATUS_OBJECT_PATH_NOT_FOUND) {
+                return false;
+            }
+            throw e;
         }
-        return false;
+        try {
+            closeFile(fileIdOf(resp));
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    /** 当前会话是否还活着（上层会话缓存复用前检查） */
+    boolean isConnected() {
+        Socket s = socket;
+        return connected && s != null && !s.isClosed();
     }
 
     /** 打开文件用于随机读取 */
@@ -307,7 +345,12 @@ public class Smb2Client {
         sessionId = 0;
         treeId = 0;
         signing = false;
+        byte[] sk = signingKey;
         signingKey = null;
+        if (sk != null) Arrays.fill(sk, (byte) 0);
+        byte[] raw = sessionKeyRaw;
+        sessionKeyRaw = null;
+        if (raw != null && raw != sk) Arrays.fill(raw, (byte) 0);
         // v1.49：只关 socket，不把 in/out 置空。
         // 播放线程可能正阻塞在 in.read()/out.write() 里，置空会变成 NullPointerException，
         // 而 NPE 不是 IOException，调用方的重试逻辑接不住；关 socket 让它老老实实抛 "Socket closed"。
@@ -337,10 +380,11 @@ public class Smb2Client {
         }
 
         @Override
-        public int read(byte[] buf, int off, int len) throws IOException {
+        public synchronized int read(byte[] buf, int off, int len) throws IOException {
             if (closed) throw new IOException("文件已关闭");
             if (pos >= fileSize) return -1;
-            int want = (int) Math.min(len, Math.min(fileSize - pos, Math.min(maxReadSize, 1 << 20)));
+            // 未声明 LargeMTU：单次 READ 上限 64KB，否则严格服务器会因 credit 不足拒绝
+            int want = (int) Math.min(len, Math.min(fileSize - pos, Math.min(maxReadSize, 65536)));
             if (want <= 0) return -1;
             int n = readAt(fileId, pos, buf, off, want);
             if (n > 0) pos += n;
@@ -348,7 +392,7 @@ public class Smb2Client {
         }
 
         @Override
-        public void seek(long p) throws IOException {
+        public synchronized void seek(long p) throws IOException {
             if (p < 0) p = 0;
             pos = p;
         }
@@ -359,7 +403,7 @@ public class Smb2Client {
         }
 
         @Override
-        public void close() {
+        public synchronized void close() {
             if (closed) return;
             closed = true;
             try {
@@ -384,7 +428,7 @@ public class Smb2Client {
         byte[] body = new byte[bodyLen];
         le16(body, 0, 36);
         le16(body, 2, dialects.length);
-        le16(body, 4, 0x0001);          // SecurityMode: signing enabled
+        le16(body, 4, 0x0003);          // SecurityMode: signing enabled + required
         le16(body, 6, 0);
         le32(body, 8, 0);               // Capabilities：不声明 DFS/加密/LargeMTU
         System.arraycopy(clientGuid, 0, body, 12, 16);
@@ -396,11 +440,27 @@ public class Smb2Client {
         }
 
         byte[] h = header(CMD_NEGOTIATE, 0, 0, 1);
-        byte[] resp = transact(h, body, false);
+        byte[] resp = transact(h, body, false, 1 << 20);
         int st = statusOf(resp);
         if (st != STATUS_SUCCESS) throw new Smb2Exception(st, "SMB2 协商失败", describe(st, "协商"));
+        requireMin(resp, 64 + 36, "协商");
 
         dialect = le16(resp, 64 + 4);
+        if (dialect == DIALECT_SMB1_ONLY) {
+            // 服务器明确表示只支持 SMB1：这是唯一允许自动降级 SMB1 的协商结果
+            throw new Smb2Exception(STATUS_NOT_SUPPORTED, "服务器只支持 SMB1", "协商");
+        }
+        boolean offered = false;
+        for (int d : dialects) {
+            if (d == dialect) offered = true;
+        }
+        if (!offered) {
+            throw new IOException("服务器返回未声明的 SMB 方言 0x" + Integer.toHexString(dialect));
+        }
+        int serverSecurityMode = le16(resp, 64 + 2);
+        if ((serverSecurityMode & 0x0001) == 0) {
+            throw new IOException("服务器未启用 SMB 签名，拒绝在无完整性保护下继续");
+        }
         maxTransactSize = (int) le32(resp, 64 + 28);
         maxReadSize = (int) le32(resp, 64 + 32);
         if (maxTransactSize <= 0) maxTransactSize = 65536;
@@ -421,10 +481,11 @@ public class Smb2Client {
         byte[] type2 = null;
 
         for (int round = 0; round < 4; round++) {
+            checkLen16(token.length, "认证令牌");
             byte[] body = new byte[24 + token.length];
             le16(body, 0, 25);
             body[2] = 0;                          // Flags
-            body[3] = 0x01;                       // SecurityMode: signing enabled
+            body[3] = 0x03;                       // SecurityMode: signing enabled + required
             le32(body, 4, 0);
             le32(body, 8, 0);
             le16(body, 12, 64 + 24);
@@ -433,8 +494,11 @@ public class Smb2Client {
             System.arraycopy(token, 0, body, 24, token.length);
 
             byte[] h = header(CMD_SESSION_SETUP, 0, sessionId, 1);
-            byte[] resp = transact(h, body, false);
+            byte[] resp = transact(h, body, false, 1 << 20);
             int st = statusOf(resp);
+            if (st == STATUS_SUCCESS || st == STATUS_MORE_PROCESSING_REQUIRED) {
+                requireMin(resp, 64 + 8, "认证");
+            }
 
             long sid = le64(resp, 40);
             if (sid != 0) sessionId = sid;
@@ -450,11 +514,24 @@ public class Smb2Client {
             if (st != STATUS_SUCCESS) {
                 throw new Smb2Exception(st, "SMB 认证失败", describe(st, "认证"));
             }
-            // 认证通过
+            // 认证通过：先看 SessionFlags，guest/null 不能冒充已认证，加密要求不能明文硬上
+            int sessionFlags = le16(resp, 64 + 2);
+            if ((sessionFlags & 0x0004) != 0) {
+                throw new IOException("服务器要求 SMB 加密，本客户端不支持加密会话");
+            }
+            boolean guestOrNull = (sessionFlags & 0x0003) != 0;
             if (type2 == null) {
-                // 匿名或无需认证：没有会话密钥就不签名
+                if (user != null && !user.isEmpty()) {
+                    throw new Smb2Exception(0xC000006D, "服务器未校验账号就放行（匿名/guest 会话）",
+                            "已配置用户名却被映射为访客，请检查 NAS 的 guest 映射设置");
+                }
+                // 未配置账号的匿名访问：没有会话密钥就不签名
                 signing = false;
                 return;
+            }
+            if (guestOrNull && user != null && !user.isEmpty()) {
+                throw new Smb2Exception(0xC000006D, "账号被服务器映射为 guest/null 会话",
+                        "请检查 NAS 的 guest 映射设置");
             }
             deriveSigningKey(type2);
             return;
@@ -470,6 +547,7 @@ public class Smb2Client {
         }
         if (dialect >= DIALECT_300) {
             signingKey = kdf(sessionKeyRaw, "SMB2AESCMAC", "SmbSign");
+            Arrays.fill(sessionKeyRaw, (byte) 0);
         } else {
             signingKey = sessionKeyRaw;
         }
@@ -540,6 +618,7 @@ public class Smb2Client {
 
     /** 用服务器 Type2 挑战构造 NTLMv2 Type3 */
     private byte[] buildType3(byte[] type2, byte[] type1) throws IOException {
+        if (type2 == null || type2.length < 48) throw new IOException("NTLM Type2 挑战报文过短");
         int serverFlags = (int) le32(type2, 20);
         byte[] serverChallenge = Arrays.copyOfRange(type2, 24, 32);
 
@@ -556,13 +635,16 @@ public class Smb2Client {
 
         String u = user == null ? "" : user;
         String d = domain == null ? "" : domain;
+        checkLen16(u.length() * 2, "用户名");
+        checkLen16(d.length() * 2, "域名");
+        if (targetInfo.length > 60000) throw new IOException("服务器 TargetInfo 过长");
 
         byte[] ntHash = md4(utf16le(password));
         // 密码为空时 NT 哈希就是空串的 MD4，这是合法的（macOS 允许空密码账号）
         byte[] responseKey = hmacMd5(ntHash, utf16le(upper(u) + d));
 
         byte[] clientChallenge = new byte[8];
-        new Random().nextBytes(clientChallenge);
+        RNG.nextBytes(clientChallenge);
         long now = (System.currentTimeMillis() + 11644473600000L) * 10000L;  // FILETIME
 
         // blob: 01 01 00 00 | 00 00 00 00 | timestamp | clientChallenge | 00*4 | targetInfo | 00*4
@@ -585,6 +667,7 @@ public class Smb2Client {
         p += 4;                                     // terminator
 
         byte[] ntProof = hmacMd5(responseKey, concat(serverChallenge, blob));
+        Arrays.fill(ntHash, (byte) 0);
         byte[] ntResponse = concat(ntProof, blob);
         byte[] lmResponse = concat(hmacMd5(responseKey, concat(serverChallenge, clientChallenge)), clientChallenge);
 
@@ -593,7 +676,7 @@ public class Smb2Client {
         boolean keyExch = (serverFlags & NTLM_KEY_EXCH) != 0;
         if (keyExch) {
             byte[] randomKey = new byte[16];
-            new Random().nextBytes(randomKey);
+            RNG.nextBytes(randomKey);
             exportedSessionKey = randomKey;
             sessionKeyRaw = randomKey;
         } else {
@@ -613,6 +696,14 @@ public class Smb2Client {
         if (keyExch && exportedSessionKey != null) {
             encKey = rc4(sessionBaseKey, exportedSessionKey);
         }
+
+        Arrays.fill(responseKey, (byte) 0);
+        if (keyExch) Arrays.fill(sessionBaseKey, (byte) 0);
+        checkLen16(lmResponse.length, "LM 响应");
+        checkLen16(ntResponse.length, "NT 响应");
+        checkLen16(u16Domain.length, "域名");
+        checkLen16(u16User.length, "用户名");
+        checkLen16(encKey.length, "加密会话密钥");
 
         int fixed = 64 + 8 + (micRequired ? 16 : 0);
         int off = fixed;
@@ -703,6 +794,7 @@ public class Smb2Client {
         socket.setSoTimeout(10000);
         String unc = "\\\\" + host + "\\" + share;
         byte[] path = utf16le(unc);
+        checkLen16(path.length, "共享路径");
         byte[] body = new byte[8 + path.length];
         le16(body, 0, 9);
         le16(body, 2, 0);
@@ -711,10 +803,15 @@ public class Smb2Client {
         System.arraycopy(path, 0, body, 8, path.length);
 
         byte[] h = header(CMD_TREE_CONNECT, 0, sessionId, 1);
-        byte[] resp = transact(h, body, true);
+        byte[] resp = transact(h, body, true, 1 << 20);
         int st = statusOf(resp);
         if (st != STATUS_SUCCESS) {
             throw new Smb2Exception(st, "挂载共享失败", describe(st, "挂载 \\\\" + host + "\\" + share));
+        }
+        requireMin(resp, 64 + 16, "挂载共享");
+        int shareFlags = (int) le32(resp, 64 + 4);
+        if ((shareFlags & 0x00008000) != 0) {
+            throw new IOException("该共享要求 SMB 加密，本客户端不支持加密会话");
         }
         treeId = (int) le32(resp, 36);
     }
@@ -726,6 +823,7 @@ public class Smb2Client {
     private byte[] createRequest(String path, boolean directory) throws IOException {
         String name = smbName(path);
         byte[] nameBuf = utf16le(name);
+        checkLen16(nameBuf.length, "路径");
         byte[] body = new byte[56 + nameBuf.length];
         le16(body, 0, 57);
         body[2] = 0;
@@ -745,11 +843,12 @@ public class Smb2Client {
         System.arraycopy(nameBuf, 0, body, 56, nameBuf.length);
 
         byte[] h = header(CMD_CREATE, treeId, sessionId, 1);
-        byte[] resp = transact(h, body, true);
+        byte[] resp = transact(h, body, true, 1 << 20);
         int st = statusOf(resp);
-        if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) {
+        if (st != STATUS_SUCCESS) {
             throw new Smb2Exception(st, "打开失败", describe(st, (directory ? "目录 " : "文件 ") + name));
         }
+        requireMin(resp, 64 + 80, "打开");
         return resp;
     }
 
@@ -766,11 +865,13 @@ public class Smb2Client {
         le32(body, 28, Math.min(maxTransactSize, 65536));
         System.arraycopy(pattern, 0, body, 32, pattern.length);
 
-        socket.setSoTimeout(15000);
         byte[] h = header(CMD_QUERY_DIRECTORY, treeId, sessionId, 1);
-        byte[] resp = transact(h, body, true);
+        byte[] resp = transact(h, body, true, (1 << 20));
         int st = statusOf(resp);
-        if (st == STATUS_SUCCESS || st == STATUS_BUFFER_OVERFLOW) return resp;
+        if (st == STATUS_SUCCESS || st == STATUS_BUFFER_OVERFLOW) {
+            requireMin(resp, 64 + 8, "列目录");
+            return resp;
+        }
         if (st == STATUS_NO_MORE_FILES) return null;
         throw new Smb2Exception(st, "列目录失败", describe(st, "列目录"));
     }
@@ -790,12 +891,13 @@ public class Smb2Client {
         le16(body, 46, 0);
 
         byte[] h = header(CMD_READ, treeId, sessionId, 1);
-        byte[] resp = transact(h, body, true);
+        byte[] resp = transact(h, body, true, 64 + 1024 + len);
         int st = statusOf(resp);
-        if (st != STATUS_SUCCESS && st != 0x00000103 /* STATUS_PENDING */) {
+        if (st != STATUS_SUCCESS) {
             if (st == 0xC0000011) return -1;   // STATUS_END_OF_FILE
             throw new Smb2Exception(st, "读取失败", describe(st, "读取"));
         }
+        requireMin(resp, 64 + 16, "读取");
         int dataOff = resp[64 + 2] & 0xFF;
         int dataLen = (int) le32(resp, 64 + 4);
         if (dataLen <= 0) return -1;
@@ -817,7 +919,7 @@ public class Smb2Client {
         le32(body, 4, 0);
         System.arraycopy(fileId, 0, body, 8, 16);
         byte[] h = header(CMD_CLOSE, treeId, sessionId, 1);
-        transact(h, body, true);
+        transact(h, body, true, 1 << 20);
     }
 
     private static byte[] fileIdOf(byte[] resp) {
@@ -825,14 +927,14 @@ public class Smb2Client {
     }
 
     /** 把路径转成 SMB2 的 name（反斜杠分隔、无前导斜杠；根目录为空串） */
-    private static String smbName(String path) {
+    private static String smbName(String path) throws IOException {
         if (path == null) return "";
         String p = path.replace('/', '\\').trim();
         while (p.startsWith("\\")) p = p.substring(1);
         while (p.endsWith("\\")) p = p.substring(0, p.length() - 1);
-        // 去掉 "." 与 ".."，避免服务器拒绝
         StringBuilder sb = new StringBuilder();
         for (String seg : p.split("\\\\")) {
+            if (seg.equals("..")) throw new IOException("路径不允许包含 .. 段：" + path);
             if (seg.isEmpty() || seg.equals(".")) continue;
             if (sb.length() > 0) sb.append('\\');
             sb.append(seg);
@@ -840,7 +942,7 @@ public class Smb2Client {
         return sb.toString();
     }
 
-    private void parseDirEntries(byte[] resp, String path, List<FileItem> out, int nameOff) {
+    private void parseDirEntries(byte[] resp, String path, List<FileItem> out, int nameOff) throws IOException {
         int outOff = le16(resp, 64 + 2);
         int outLen = (int) le32(resp, 64 + 4);
         int start = outOff;
@@ -848,22 +950,28 @@ public class Smb2Client {
         int end = Math.min(resp.length, start + outLen);
         int p = start;
         int guard = 0;
-        while (p + nameOff <= end && guard++ < 8192) {
-            int next = (int) le32(resp, p);
+        while ((long) p + nameOff <= end && guard++ < 8192) {
+            long next = le32(resp, p);
             long eof = le64(resp, p + 40);
             int attr = (int) le32(resp, p + 56);
-            int nameLen = (int) le32(resp, p + 60);
-            if (p + nameOff + nameLen > end) break;
+            long nameLenL = le32(resp, p + 60);
+            if ((long) p + nameOff + nameLenL > end) break;
+            int nameLen = (int) nameLenL;
             String name = utf16leDecode(resp, p + nameOff, nameLen);
-            if (name != null && !name.isEmpty() && !".".equals(name) && !"..".equals(name)) {
+            // 目录项名只能是单个路径段：含分隔符的一律跳过，防服务器塞穿越路径
+            if (name != null && !name.isEmpty() && !".".equals(name) && !"..".equals(name)
+                    && name.indexOf('/') < 0 && name.indexOf('\\') < 0) {
+                if (out.size() >= 20000) throw new IOException("目录条目过多（超过 20000），已停止列出");
                 boolean isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 String childPath = (path == null || path.isEmpty() || "/".equals(path))
                         ? "/" + name
                         : (path.endsWith("/") ? path + name : path + "/" + name);
-                out.add(new FileItem(name, childPath, isDir, isDir ? 0 : eof, formatTime(le64(resp, p + 24))));
+                out.add(new FileItem(name, childPath, isDir, isDir ? 0 : Math.max(0, eof), formatTime(le64(resp, p + 24))));
             }
             if (next <= 0) break;
-            p += next;
+            if (next < (long) nameOff + nameLenL) break;   // next 指向条目内部：报文损坏，停
+            if ((long) p + next > end) break;
+            p += (int) next;
         }
     }
 
@@ -873,14 +981,20 @@ public class Smb2Client {
         long ms = fileTime / 10000L - 11644473600000L;
         if (ms <= 0) return "";
         try {
-            return TIME_FMT.format(new java.util.Date(ms));
+            return TIME_FMT.get().format(new java.util.Date(ms));
         } catch (Throwable t) {
             return "";
         }
     }
 
-    private static final java.text.SimpleDateFormat TIME_FMT =
-            new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US);
+    // SimpleDateFormat 非线程安全：每线程一份
+    private static final ThreadLocal<java.text.SimpleDateFormat> TIME_FMT =
+            new ThreadLocal<java.text.SimpleDateFormat>() {
+                @Override
+                protected java.text.SimpleDateFormat initialValue() {
+                    return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US);
+                }
+            };
 
     /* ============================================================
      *  报文收发与签名
@@ -898,55 +1012,106 @@ public class Smb2Client {
         le16(h, 14, 1);
         le32(h, 16, 0);
         le32(h, 20, 0);
-        le64(h, 24, messageId++);
+        le64(h, 24, 0);   // MessageId 由 transact 在 ioLock 内分配，避免并发重号
         le32(h, 32, 0);
         le32(h, 36, treeIdArg);
         le64(h, 40, sessionIdArg);
         return h;
     }
 
-    /** 发一个请求，返回响应 PDU（含 64 字节头）。签名按需自动加上 */
-    private byte[] transact(byte[] h, byte[] body, boolean allowSign) throws IOException {
+    /** 发一个请求，返回响应 PDU（含 64 字节头）。签名按需自动加上并强制校验响应签名 */
+    private byte[] transact(byte[] h, byte[] body, boolean allowSign, int maxResp) throws IOException {
         synchronized (ioLock) {
             if (out == null || in == null) throw new IOException("SMB 会话已关闭");
             if (handshakeDeadline > 0 && System.currentTimeMillis() > handshakeDeadline) {
                 throw new Smb2Exception(0, "连接超时", "卡在「" + lastStage + "」这一步（总共超过 30 秒）");
             }
-            if (!allowSign) {
-                // 协商/认证阶段签名还没建立
-            } else if (signing && signingKey != null) {
+            int command = le16(h, 12);
+            long reqSessionId = le64(h, 40);
+            long reqMessageId = messageId++;
+            le64(h, 24, reqMessageId);
+            // 按命令设超时，不让目录查询的超时污染播放读（反之亦然）
+            Socket s = socket;
+            if (s != null) {
+                s.setSoTimeout(command == CMD_READ ? 30000
+                        : command == CMD_QUERY_DIRECTORY ? 15000 : 10000);
+            }
+            byte[] key = signingKey;
+            boolean sign = allowSign && signing && key != null;
+            if (sign) {
                 le32(h, 16, (int) (le32(h, 16) | FLAGS_SIGNED));
             }
             byte[] pdu = concat(h, body);
-            if (allowSign && signing && signingKey != null) {
-                byte[] sig = computeSignature(pdu);
+            if (sign) {
+                byte[] sig = computeSignature(pdu, key);
                 System.arraycopy(sig, 0, pdu, 48, 16);
             }
             sendFramed(pdu);
-            byte[] resp = readFramed();
-            // 服务端签名能验证就验证（失败只记录，不中断——某些服务器不签名响应）
-            // 服务器若签名响应，顺手校验（只统计，不阻断：个别服务器不签响应）
-            verifyServerSignature(resp);
-            return resp;
+            for (int pending = 0; ; pending++) {
+                byte[] resp = readFramed(maxResp);
+                validateResponse(resp, command, reqSessionId, reqMessageId);
+                if (sign) {
+                    // 已建立签名密钥：响应必须带签名且验证通过，否则整条会话不可信
+                    if ((le32(resp, 16) & FLAGS_SIGNED) == 0 || !verifyServerSignature(resp, key)) {
+                        closeQuietly();
+                        throw new IOException("SMB 响应签名校验失败，连接已断开");
+                    }
+                }
+                if (statusOf(resp) != STATUS_PENDING) return resp;
+                // STATUS_PENDING 只是中间响应，继续等同一请求的最终响应
+                if (pending >= 10) {
+                    closeQuietly();
+                    throw new IOException("SMB 服务器持续返回 STATUS_PENDING，连接已断开");
+                }
+            }
         }
     }
 
-    private byte[] computeSignature(byte[] pdu) throws IOException {
+    /** 响应结构校验：魔数 / StructureSize / Command / SessionId / MessageId 与请求一致 */
+    private static void validateResponse(byte[] resp, int command, long reqSessionId, long reqMessageId)
+            throws IOException {
+        if (resp.length >= 4 && (resp[0] & 0xFF) == 0xFF
+                && resp[1] == 'S' && resp[2] == 'M' && resp[3] == 'B'
+                && command == CMD_NEGOTIATE) {
+            // 老设备用 SMB1 报文回应协商：明确的 SMB1-only 证据，允许降级
+            throw new Smb2Exception(STATUS_NOT_SUPPORTED, "服务器只支持 SMB1", "协商");
+        }
+        if (resp.length < 64
+                || (resp[0] & 0xFF) != 0xFE || resp[1] != 'S' || resp[2] != 'M' || resp[3] != 'B') {
+            throw new IOException("SMB 响应魔数不正确");
+        }
+        if (le16(resp, 4) != 64) throw new IOException("SMB 响应 StructureSize 不正确");
+        if (le16(resp, 12) != command) throw new IOException("SMB 响应命令与请求不一致");
+        if (le64(resp, 24) != reqMessageId) throw new IOException("SMB 响应 MessageId 与请求不一致");
+        if (reqSessionId != 0 && le64(resp, 40) != reqSessionId) {
+            throw new IOException("SMB 响应 SessionId 与请求不一致");
+        }
+    }
+
+    private static void requireMin(byte[] resp, int min, String what) throws IOException {
+        if (resp == null || resp.length < min) throw new IOException("SMB " + what + "响应过短");
+    }
+
+    private static void checkLen16(int len, String what) throws IOException {
+        if (len < 0 || len > 0xFFFF) throw new IOException(what + "过长（" + len + " 字节）");
+    }
+
+    private byte[] computeSignature(byte[] pdu, byte[] key) throws IOException {
         byte[] tmp = Arrays.copyOf(pdu, pdu.length);
         Arrays.fill(tmp, 48, 64, (byte) 0);
         if (dialect >= DIALECT_300) {
-            return aesCmac(signingKey, tmp);
+            return aesCmac(key, tmp);
         }
-        return hmacSha256(signingKey, tmp);
+        return hmacSha256(key, tmp);
     }
 
-    private boolean verifyServerSignature(byte[] resp) {
+    private boolean verifyServerSignature(byte[] resp, byte[] key) {
         if (resp == null || resp.length < 64) return false;
         if ((le32(resp, 16) & FLAGS_SIGNED) == 0) return false;
-        if (!signing || signingKey == null) return false;
+        if (key == null) return false;
         try {
             byte[] got = Arrays.copyOfRange(resp, 48, 64);
-            byte[] calc = computeSignature(resp);
+            byte[] calc = computeSignature(resp, key);
             boolean ok = Arrays.equals(Arrays.copyOf(calc, 16), got);
             if (ok) sigOk++; else sigBad++;
             return ok;
@@ -966,10 +1131,10 @@ public class Smb2Client {
         out.flush();
     }
 
-    private byte[] readFramed() throws IOException {
+    private byte[] readFramed(int maxResp) throws IOException {
         byte[] len = readFully(4);
         int n = ((len[1] & 0xFF) << 16) | ((len[2] & 0xFF) << 8) | (len[3] & 0xFF);
-        if (n <= 0 || n > (16 << 20)) throw new IOException("SMB 响应长度异常：" + n);
+        if (n <= 0 || n > maxResp) throw new IOException("SMB 响应长度异常：" + n);
         byte[] pdu = readFully(n);
         if (pdu.length < 64) throw new IOException("SMB 响应过短");
         return pdu;

@@ -4,9 +4,13 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URLDecoder;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 import jcifs.smb.NtlmPasswordAuthentication;
 import jcifs.smb.SmbFile;
@@ -55,11 +59,30 @@ public class SmbClient {
 
     private Smb2Client smb2;        // 复用的 SMB2 会话
     private String protoInfo = "";  // 实际用的协议（诊断显示用）
+    private CacheEntry heldEntry;   // 本实例持有的缓存引用
+    private boolean acquiredFromCache;
+    private boolean sessionProven;   // 本会话已成功完成过操作（断了值得重连重试）
+
+    /* ---- SMB2 会话静态缓存 ----
+     * 进文件夹卡顿的主因之一是每层都新建 SmbClient 反复协商+认证（Main 连接测试、
+     * Browse、缩略图代理、播放代理各来一轮）。按 host+port+share+user+pass 共享
+     * 同一条已认证会话，引用计数管理；close 只减计数，闲置保留下次直接用；
+     * 出错 drop 时从缓存移除并关 socket，下次重连。key 是字段的 SHA-256，
+     * 密码不以明文进 key、不落盘、不打日志。 */
+    private static final Object CACHE_LOCK = new Object();
+    private static final Map<String, CacheEntry> SESSION_CACHE = new HashMap<>();
+
+    private static class CacheEntry {
+        Smb2Client client;
+        String protoInfo;
+        int refs;
+        boolean dead;
+    }
 
     /** 指定端口（非 445 的 NAS / 测试环境） */
     public SmbClient(String host, int port, String share, String user, String password) {
-        this.host = host == null ? "" : host.trim();
-        this.port = port > 0 ? port : 445;
+        this.host = stripBrackets(host == null ? "" : host.trim());
+        this.port = (port >= 1 && port <= 65535) ? port : 445;
         this.share = share == null ? "" : share.trim();
         this.user = user == null ? "" : user.trim();
         this.pass = password == null ? "" : password;
@@ -68,16 +91,24 @@ public class SmbClient {
     public SmbClient(String host, String share, String user, String password) {
         String h = host == null ? "" : host.trim();
         int p = 445;
-        // 支持 "192.168.1.10:1445" 这种非标准端口（测试 / 特殊 NAS 都会用）
-        int colon = h.lastIndexOf(':');
-        if (colon > 0 && h.indexOf(']') < 0) {
-            String portStr = h.substring(colon + 1);
-            if (portStr.matches("\\d{1,5}")) {
-                try {
-                    p = Integer.parseInt(portStr);
-                    h = h.substring(0, colon);
-                } catch (NumberFormatException ignored) {
+        if (h.startsWith("[")) {
+            // IPv6 字面量：[::1] 或 [::1]:1445
+            int close = h.indexOf(']');
+            if (close > 0) {
+                String rest = h.substring(close + 1);
+                if (rest.startsWith(":") && rest.length() > 1) {
+                    int parsed = parsePort(rest.substring(1));
+                    if (parsed > 0) p = parsed;
                 }
+                h = h.substring(1, close);
+            }
+        } else if (h.indexOf(':') == h.lastIndexOf(':') && h.indexOf(':') > 0) {
+            // 支持 "192.168.1.10:1445"；多个冒号是裸 IPv6，不拆端口
+            int colon = h.lastIndexOf(':');
+            int parsed = parsePort(h.substring(colon + 1));
+            if (parsed > 0) {
+                p = parsed;
+                h = h.substring(0, colon);
             }
         }
         this.host = h;
@@ -105,12 +136,60 @@ public class SmbClient {
 
     private synchronized Smb2Client smb2() throws IOException {
         if (smb2 != null) return smb2;
+        validateHost();
+        String key = cacheKey();
+        synchronized (CACHE_LOCK) {
+            CacheEntry e = SESSION_CACHE.get(key);
+            if (e != null && !e.dead && e.client != null && e.client.isConnected()) {
+                e.refs++;
+                heldEntry = e;
+                smb2 = e.client;
+                protoInfo = e.protoInfo;
+                acquiredFromCache = true;
+                return smb2;
+            }
+            if (e != null) {
+                SESSION_CACHE.remove(key);
+                e.dead = true;
+                if (e.client != null) e.client.close();
+            }
+        }
+        // 缓存未命中：在缓存锁外建连，避免堵住其它服务器的会话获取
+        Smb2Client c = connectSmb2();
+        String info = protoInfo;
+        synchronized (CACHE_LOCK) {
+            CacheEntry e = SESSION_CACHE.get(key);
+            if (e != null && !e.dead && e.client != null && e.client.isConnected()) {
+                // 并发下别人先建好了：关掉自己这条，用现成的
+                c.close();
+                e.refs++;
+                heldEntry = e;
+                smb2 = e.client;
+                protoInfo = e.protoInfo;
+                acquiredFromCache = true;
+                return smb2;
+            }
+            evictIdleLocked();
+            CacheEntry ne = new CacheEntry();
+            ne.client = c;
+            ne.protoInfo = info;
+            ne.refs = 1;
+            SESSION_CACHE.put(key, ne);
+            heldEntry = ne;
+            smb2 = c;
+            acquiredFromCache = false;
+        sessionProven = false;
+            return smb2;
+        }
+    }
+
+    /** 新建一条 SMB2 会话（含 SMB3 签名被拒时降 2.1，降级后同样探测根目录） */
+    private Smb2Client connectSmb2() throws IOException {
         Smb2Client c = new Smb2Client(host, port, share, user, pass, 0x0302);
         try {
             c.connect();
             // 探一下：SMB3 签名算法不对时，这里就会 ACCESS_DENIED，好过等到播放中途才暴露
             c.list("");
-            smb2 = c;
             protoInfo = c.dialectName();
             return c;
         } catch (Smb2Client.Smb2Exception e) {
@@ -124,6 +203,7 @@ public class SmbClient {
             Smb2Client d = new Smb2Client(host, port, share, user, pass, 0x0210);
             try {
                 d.connect();
+                d.list("");   // 降级后必须同样探测通过才用
             } catch (IOException e2) {
                 try {
                     d.close();
@@ -131,7 +211,6 @@ public class SmbClient {
                 }
                 throw e2;
             }
-            smb2 = d;
             protoInfo = d.dialectName() + "（SMB3 签名被拒，已自动降级）";
             return d;
         } catch (IOException e) {
@@ -143,24 +222,109 @@ public class SmbClient {
         }
     }
 
-    /** 实际生效的协议描述，连上也顺便告诉用户走的是哪一版 */
-    public String info() {
-        if (smb2 != null && !protoInfo.isEmpty()) return protoInfo;
-        return "SMB1";
-    }
-
-    private void dropSmb2() {
-        if (smb2 != null) {
-            try {
-                smb2.close();
-            } catch (Throwable ignored) {
+    private String cacheKey() {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            String material = host + "\u0000" + port + "\u0000" + share + "\u0000" + user + "\u0000";
+            md.update(material.getBytes("UTF-8"));
+            byte[] passBytes = pass.getBytes("UTF-8");
+            md.update(passBytes);
+            Arrays.fill(passBytes, (byte) 0);
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
             }
-            smb2 = null;
+            return sb.toString();
+        } catch (Exception e) {
+            // SHA-256 在 Android 上必然存在；真没了就退回不含密码的弱 key（只影响复用命中）
+            return host + ":" + port + "/" + share + "@" + user;
         }
     }
 
-    public void close() {
-        dropSmb2();
+    /** 缓存条目过多时淘汰闲置（refs==0）的，调用方须持有 CACHE_LOCK */
+    private static void evictIdleLocked() {
+        if (SESSION_CACHE.size() < 8) return;
+        Iterator<Map.Entry<String, CacheEntry>> it = SESSION_CACHE.entrySet().iterator();
+        while (it.hasNext() && SESSION_CACHE.size() >= 8) {
+            CacheEntry e = it.next().getValue();
+            if (e.refs <= 0) {
+                it.remove();
+                e.dead = true;
+                if (e.client != null) e.client.close();
+            }
+        }
+    }
+
+    private void validateHost() throws IOException {
+        if (host.isEmpty() || host.indexOf('@') >= 0 || host.indexOf('/') >= 0
+                || host.indexOf('?') >= 0 || host.indexOf(' ') >= 0) {
+            throw new IOException("SMB 主机地址不合法：" + host);
+        }
+    }
+
+    private static String stripBrackets(String h) {
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            return h.substring(1, h.length() - 1);
+        }
+        return h;
+    }
+
+    private static int parsePort(String s) {
+        if (s == null || s.isEmpty() || s.length() > 5) return -1;
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) return -1;
+        }
+        int v = Integer.parseInt(s);
+        return (v >= 1 && v <= 65535) ? v : -1;
+    }
+
+    /** 实际生效的协议描述，连上也顺便告诉用户走的是哪一版 */
+    public String info() {
+        if (!protoInfo.isEmpty()) return protoInfo;
+        return "SMB1";
+    }
+
+    /** 会话出错时丢弃：从缓存移除并关 socket，其它持有者下次操作会失败并各自重连 */
+    private synchronized void dropSmb2() {
+        CacheEntry e = heldEntry;
+        heldEntry = null;
+        Smb2Client c = smb2;
+        smb2 = null;
+        acquiredFromCache = false;
+        sessionProven = false;
+        if (e != null) {
+            synchronized (CACHE_LOCK) {
+                if (!e.dead) {
+                    e.dead = true;
+                    Iterator<Map.Entry<String, CacheEntry>> it = SESSION_CACHE.entrySet().iterator();
+                    while (it.hasNext()) {
+                        if (it.next().getValue() == e) it.remove();
+                    }
+                }
+            }
+        }
+        if (c != null) {
+            try {
+                c.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 只减引用计数，会话留在缓存里闲置复用（进文件夹不再反复协商认证） */
+    public synchronized void close() {
+        CacheEntry e = heldEntry;
+        heldEntry = null;
+        smb2 = null;
+        acquiredFromCache = false;
+        sessionProven = false;
+        if (e != null) {
+            synchronized (CACHE_LOCK) {
+                if (e.refs > 0) e.refs--;
+            }
+        }
     }
 
     /** SMB2 是否可用（不被设置禁用） */
@@ -211,7 +375,7 @@ public class SmbClient {
             }
         }
         // SMB1 兜底：老设备可能只认它
-        SmbFile dir = new SmbFile(buildSmbUrl(""), getAuth());
+        SmbFile dir = new SmbFile(buildSmbUrl("", true), getAuth());
         SmbFile[] children = dir.listFiles();
         if (children == null) {
             throw new Exception("无法列出目录，请检查共享名、账号或权限");
@@ -233,19 +397,24 @@ public class SmbClient {
                 if (!smb1Allowed() || !shouldFallbackToSmb1(e)) throw enrich(e);
             }
         }
-        SmbFile f = new SmbFile(buildSmbUrl(p), getAuth());
+        SmbFile f = new SmbFile(buildSmbUrl(p, false), getAuth());
         return new Smb1Handle(new SmbRandomAccessFile(f, "r"), f.length());
     }
 
     /** 读取整个小文件（字幕） */
     public InputStream getInputStream(String path) throws Exception {
+        final int maxBytes = 8 << 20;   // 字幕上限 8MB，防整文件入内存 OOM
         SmbHandle h = open(path);
         try {
             long size = h.size();
+            if (size > maxBytes) throw new IOException("文件过大（" + size + " 字节），超过 8MB 上限");
             ByteArrayOutputStream bos = new ByteArrayOutputStream(size > 0 && size < (1 << 20) ? (int) size : 8192);
             byte[] buf = new byte[8192];
             int n;
+            int total = 0;
             while ((n = h.read(buf, 0, buf.length)) > 0) {
+                total += n;
+                if (total > maxBytes) throw new IOException("文件过大，超过 8MB 上限");
                 bos.write(buf, 0, n);
             }
             return new ByteArrayInputStream(bos.toByteArray());
@@ -269,12 +438,12 @@ public class SmbClient {
                 if (!smb1Allowed() || !shouldFallbackToSmb1(e)) throw enrich(e);
             }
         }
-        return new SmbFile(buildSmbUrl(p), getAuth()).length();
+        return new SmbFile(buildSmbUrl(p, false), getAuth()).length();
     }
 
     /** 生成 smb:// URL（百分号编码，供内部解析 / 日志显示） */
     public String getFileUrl(String path) throws Exception {
-        return buildSmbUrl(path == null ? "" : path);
+        return buildSmbUrl(path == null ? "" : path, false);
     }
 
     /* ============================================================
@@ -283,7 +452,7 @@ public class SmbClient {
 
     private List<FileItem> listSmb1(String path) throws Exception {
         List<FileItem> items = new ArrayList<>();
-        SmbFile dir = new SmbFile(buildSmbUrl(path), getAuth());
+        SmbFile dir = new SmbFile(buildSmbUrl(path, true), getAuth());
         SmbFile[] children = dir.listFiles();
         if (children == null) {
             throw new Exception("SMB1 无法列出目录，请检查共享名、账号或权限");
@@ -299,7 +468,8 @@ public class SmbClient {
                     .format(new java.util.Date(lastMod))
                     : "";
             String cleanName = name.endsWith("/") ? name.substring(0, name.length() - 1) : name;
-            if (cleanName.isEmpty() || ".".equals(cleanName) || "..".equals(cleanName)) continue;
+            if (cleanName.isEmpty() || ".".equals(cleanName) || "..".equals(cleanName)
+                    || cleanName.indexOf('/') >= 0 || cleanName.indexOf('\\') >= 0) continue;
             String childPath = (path == null || path.isEmpty() || "/".equals(path))
                     ? "/" + cleanName
                     : (path.endsWith("/") ? path + cleanName : path + "/" + cleanName);
@@ -309,23 +479,46 @@ public class SmbClient {
     }
 
     private NtlmPasswordAuthentication getAuth() {
-        if (user != null && !user.isEmpty()) {
-            return new NtlmPasswordAuthentication(null, user, pass);
+        if (user == null || user.isEmpty()) {
+            return NtlmPasswordAuthentication.ANONYMOUS;
         }
-        return NtlmPasswordAuthentication.ANONYMOUS;
+        // 与 SMB2 一致的账号解析：DOMAIN\\user 与 user@domain
+        String domain = null;
+        String u = user;
+        int bs = u.indexOf('\\');
+        if (bs >= 0) {
+            domain = u.substring(0, bs);
+            u = u.substring(bs + 1);
+        } else {
+            int at = u.indexOf('@');
+            if (at > 0) {
+                domain = u.substring(at + 1);
+                u = u.substring(0, at);
+            }
+        }
+        return new NtlmPasswordAuthentication(domain, u, pass);
     }
 
-    private String buildSmbUrl(String path) throws Exception {
-        String base = "smb://" + host + (port != 445 ? ":" + port : "") + "/" + encodeSegment(share);
+    private String buildSmbUrl(String path, boolean directory) throws Exception {
+        validateHost();
+        if (share.isEmpty() || share.indexOf('/') >= 0 || share.indexOf('\\') >= 0
+                || "..".equals(share)) {
+            throw new IOException("SMB 共享名不合法：" + share);
+        }
+        String hostPart = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
+        String base = "smb://" + hostPart + (port != 445 ? ":" + port : "") + "/" + encodeSegment(share);
         if (path == null || path.isEmpty() || "/".equals(path)) {
             return base + "/";
         }
         StringBuilder sb = new StringBuilder(base);
         for (String seg : path.split("/")) {
-            if (seg.isEmpty()) continue;
+            if (seg.isEmpty() || ".".equals(seg)) continue;
+            if ("..".equals(seg) || seg.indexOf('\\') >= 0) {
+                throw new IOException("路径不合法：" + path);
+            }
             sb.append('/').append(encodeSegment(seg));
         }
-        sb.append('/');
+        if (directory) sb.append('/');
         return sb.toString();
     }
 
@@ -343,17 +536,30 @@ public class SmbClient {
 
     /** SMB2 操作：连接断了（NAS 休眠/空闲超时）就重连重试一次 */
     private <T> T withSmb2Retry(Smb2Op<T> op) throws Exception {
-        boolean hadSession = smb2 != null;
+        Smb2Client c = smb2();
+        // 缓存复用的会话可能是闲置期间被 NAS 掐掉的：第一次失败要给重连机会；
+        // 刚新建的会话失败则不重试，避免把「连不上」的等待翻倍
+        boolean hadSession;
+        synchronized (this) {
+            hadSession = acquiredFromCache || sessionProven;
+        }
         try {
-            return op.run(smb2());
+            T result = op.run(c);
+            synchronized (this) {
+                sessionProven = true;
+            }
+            return result;
         } catch (Smb2Client.Smb2Exception e) {
             throw e;   // 协议级错误（认证/权限/路径）不重试
         } catch (IOException io) {
-            // 首次连接就失败不要重试：会把「连不上」的等待时间翻倍，用户以为卡死了
             if (!hadSession) throw io;
             dropSmb2();
             try {
-                return op.run(smb2());
+                T result = op.run(smb2());
+                synchronized (this) {
+                    sessionProven = true;
+                }
+                return result;
             } catch (Exception again) {
                 dropSmb2();
                 throw again;
@@ -363,16 +569,16 @@ public class SmbClient {
 
     /** 只有「对方不认 SMB2」才值得退回 SMB1；认证失败退回也没用 */
     private static boolean shouldFallbackToSmb1(Exception e) {
+        // 只在服务器明确表示不支持 SMB2 方言/操作时才降级 SMB1。
+        // 超时、断连、解析异常一律不降级：否则攻击者干扰 SMB2 连接就能
+        // 诱使客户端改用 SMB1 重新提交凭据（协议降级攻击）。
         if (e instanceof Smb2Client.Smb2Exception) {
             int st = ((Smb2Client.Smb2Exception) e).status;
-            return st == 0xC00000BB          // NOT_SUPPORTED
-                    || st == 0xC0000010      // INVALID_DEVICE_REQUEST
-                    || st == 0xC000000D      // INVALID_PARAMETER
+            return st == 0xC00000BB          // NOT_SUPPORTED（含协商返回 0x02FF SMB1-only）
                     || st == 0xC0000002      // NOT_IMPLEMENTED
                     || st == 0xC00000C2;     // INVALID_SMB
         }
-        // 连接被拒 / 协商阶段断连 → 可能真是 SMB1 老设备
-        return true;
+        return false;
     }
 
     /** 把底层异常翻译成人话 + 给出下一步怎么做 */
@@ -408,9 +614,10 @@ public class SmbClient {
         return new Exception(msg, e);
     }
 
-    /** 解析 smb:// URL → 供播放代理使用 */
+    /** 解析 smb:// URL → 供播放代理使用。非法（端口越界/穿越段/host 含 @ 等）返回 null */
     public static String[] parseUrl(String smbUrl) {
         // smb://host[:port]/share/a/b%20c.mkv → {host, port, share, path}
+        // IPv6：smb://[::1]:445/share/file
         if (smbUrl == null) return null;
         String s = smbUrl;
         if (s.startsWith("smb://")) s = s.substring(6);
@@ -419,28 +626,76 @@ public class SmbClient {
         String hostPart = s.substring(0, slash);
         String rest = s.substring(slash + 1);
         String port = "445";
-        int colon = hostPart.lastIndexOf(':');
-        if (colon > 0) {
-            port = hostPart.substring(colon + 1);
-            hostPart = hostPart.substring(0, colon);
+        if (hostPart.startsWith("[")) {
+            int close = hostPart.indexOf(']');
+            if (close <= 0) return null;
+            String tail = hostPart.substring(close + 1);
+            if (!tail.isEmpty()) {
+                if (!tail.startsWith(":")) return null;
+                int parsed = parsePort(tail.substring(1));
+                if (parsed < 0) return null;
+                port = String.valueOf(parsed);
+            }
+            hostPart = hostPart.substring(1, close);
+        } else {
+            int colon = hostPart.lastIndexOf(':');
+            if (colon > 0 && hostPart.indexOf(':') == colon) {
+                int parsed = parsePort(hostPart.substring(colon + 1));
+                if (parsed < 0) return null;
+                port = String.valueOf(parsed);
+                hostPart = hostPart.substring(0, colon);
+            }
+        }
+        if (hostPart.isEmpty() || hostPart.indexOf('@') >= 0 || hostPart.indexOf('?') >= 0
+                || hostPart.indexOf(' ') >= 0) {
+            return null;
         }
         String[] parts = rest.split("/");
         if (parts.length == 0) return null;
-        String shareName;
+        String shareName = decode(parts[0]);
+        if (shareName.isEmpty() || "..".equals(shareName)
+                || shareName.indexOf('/') >= 0 || shareName.indexOf('\\') >= 0) {
+            return null;
+        }
         StringBuilder path = new StringBuilder();
-        int startIdx = 0;
-        shareName = decode(parts[0]);
-        startIdx = 1;
-        for (int i = startIdx; i < parts.length; i++) {
+        for (int i = 1; i < parts.length; i++) {
             if (parts[i].isEmpty()) continue;
-            path.append('/').append(decode(parts[i]));
+            String seg = decode(parts[i]);
+            if ("..".equals(seg) || seg.indexOf('/') >= 0 || seg.indexOf('\\') >= 0) {
+                return null;
+            }
+            path.append('/').append(seg);
         }
         return new String[]{hostPart, port, shareName, path.toString()};
     }
 
+    /** 百分号解码（UTF-8）；不用 URLDecoder，字面 + 不能变空格 */
     private static String decode(String s) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < s.length()) {
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    bos.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            if (c < 0x80) {
+                bos.write(c);
+            } else {
+                try {
+                    byte[] b = String.valueOf(c).getBytes("UTF-8");
+                    bos.write(b, 0, b.length);
+                } catch (Exception ignored) {
+                    bos.write('?');
+                }
+            }
+        }
         try {
-            return URLDecoder.decode(s, "UTF-8");
+            return new String(bos.toByteArray(), "UTF-8");
         } catch (Exception e) {
             return s;
         }

@@ -11,6 +11,9 @@ captures/
 # ---- 签名文件：绝对不要进版本库 ----
 *.keystore
 *.jks
+*.p12
+*.pem
+*.key
 keystore.properties
 
 # ---- 打的包：走 GitHub Releases 分发，仓库里不塞二进制 ----

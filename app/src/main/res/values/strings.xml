@@ -7,7 +7,7 @@
     <string name="main_slogan">选一个影库开始播放</string>
 
     <string name="section_servers">我的服务器</string>
-    <string name="section_usb">U 盘 / 移动存储</string>
+    <string name="section_usb">本地 / 移动存储</string>
 
     <string name="smb">SMB 网络共享</string>
     <string name="smb_desc">连接 NAS / Windows 共享文件夹</string>

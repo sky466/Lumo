@@ -1724,6 +1724,37 @@ public class PlayerActivity extends Activity {
 
     // ==================== 按键 ====================
 
+    /**
+     * 确定键在分发层拦截：控制条可见时焦点可能落在别的按钮/进度条上，
+     * 按键会被那个控件吃掉，Activity 的 onKeyDown 根本收不到，
+     * 表现为「按确定键不暂停」。规则：无对话框时，确定键 =
+     * 播放/暂停，除非焦点正落在某个功能按钮上（那就执行那个按钮）。
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getAction() == KeyEvent.ACTION_DOWN
+                && (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER
+                || event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                || event.getKeyCode() == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || event.getKeyCode() == KeyEvent.KEYCODE_SPACE)
+                && (dialog == null || !dialog.isShowing())
+                && (choiceDialog == null || !choiceDialog.isShowing())) {
+            View focus = getCurrentFocus();
+            boolean onOtherButton = controllerVisible && focus != null
+                    && focus instanceof Button && focus != btnPlay
+                    && focus.getVisibility() == View.VISIBLE;
+            if (!onOtherButton) {
+                if (event.getRepeatCount() == 0) {
+                    togglePause();
+                    if (!isPlaying()) showController();
+                    else scheduleHide();
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         boolean repeat = event != null && event.getRepeatCount() > 0;

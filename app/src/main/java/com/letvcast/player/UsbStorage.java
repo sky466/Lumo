@@ -52,6 +52,22 @@ public class UsbStorage {
         }
     }
 
+    /** 本地存储（内部存储）：常驻入口，推影片/下载的文件都在这里 */
+    public static Volume internalVolume() {
+        Volume v = new Volume();
+        v.label = "本地存储";
+        try {
+            File root = Environment.getExternalStorageDirectory();
+            v.path = root.getAbsolutePath();
+            StatFs fs = new StatFs(v.path);
+            v.total = (long) fs.getBlockCount() * fs.getBlockSize();
+            v.free = (long) fs.getAvailableBlocks() * fs.getBlockSize();
+        } catch (Throwable t) {
+            v.path = "/storage/emulated/0";
+        }
+        return v;
+    }
+
     /** 移动存储的文件系统白名单（各家固件叫法不同，全列上） */
     private static final String[] REMOVABLE_FS = {
             "vfat", "fat", "fat32", "msdos", "exfat", "texfat", "sdfat", "tntfs",

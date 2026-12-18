@@ -752,18 +752,18 @@ public class MainActivity extends Activity {
     private int refreshVolumes() {
         final List<UsbStorage.Volume> vols = UsbStorage.list(this);
         usbList.removeAllViews();
-        usbCount.setText(vols.size() + " 个");
-
-        if (vols.isEmpty()) {
+        boolean hideLocal = Config.isLocalHidden(this);
+        usbCount.setText((vols.size() + (hideLocal ? 0 : 1)) + " 个");
+        if (hideLocal && vols.isEmpty()) {
             if (usbSection != null) usbSection.setVisibility(View.GONE);
-            if (usbEmpty != null) usbEmpty.setVisibility(View.GONE);
             if (usbScroll != null) usbScroll.setVisibility(View.GONE);
-            LogBus.mark("USB", "no removable volume");
             return 0;
         }
         if (usbSection != null) usbSection.setVisibility(View.VISIBLE);
         if (usbEmpty != null) usbEmpty.setVisibility(View.GONE);
         if (usbScroll != null) usbScroll.setVisibility(View.VISIBLE);
+        // 本地存储常驻第一张卡（设置里可隐藏）
+        if (!hideLocal) usbList.addView(buildUsbCard(UsbStorage.internalVolume()));
         for (UsbStorage.Volume v : vols) {
             usbList.addView(buildUsbCard(v));
         }
@@ -925,7 +925,7 @@ public class MainActivity extends Activity {
         row.setLayoutParams(rowLp);
 
         TextView badge = new TextView(this);
-        badge.setText("USB");
+        badge.setText("本地存储".equals(v.label) ? "本地" : "USB");
         badge.setTextSize(11);
         badge.setTextColor(getResources().getColor(R.color.badge_text));
         badge.setGravity(Gravity.CENTER);
@@ -981,6 +981,20 @@ public class MainActivity extends Activity {
                 openLocal(v);
             }
         });
+        if ("本地存储".equals(v.label)) {
+            // 长按本地卡片直接隐藏（只是隐藏入口，功能不受影响；设置里可恢复显示）
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View view) {
+                    Config.setLocalHidden(MainActivity.this, true);
+                    refreshVolumes();
+                    Toast.makeText(MainActivity.this,
+                            "本地存储已隐藏，设置里可恢复显示",
+                            Toast.LENGTH_SHORT).show();
+                    return true;
+                }
+            });
+        }
         return row;
     }
 
@@ -1401,6 +1415,23 @@ public class MainActivity extends Activity {
         });
         root.addView(continueRow2);
 
+        Ui.gap(this, root, 10);
+        final TextView localRow = Ui.action(this, localText(), false);
+        localRow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean next = !Config.isLocalHidden(MainActivity.this);
+                Config.setLocalHidden(MainActivity.this, next);
+                localRow.setText(localText());
+                refreshVolumes();
+                Toast.makeText(MainActivity.this,
+                        next ? "首页本地存储已隐藏（后端选片照常显示）"
+                                : "本地存储已显示",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        root.addView(localRow);
+
 
         // ===== 网络 =====
         root.addView(Ui.section(this, "网络"));
@@ -1727,6 +1758,10 @@ public class MainActivity extends Activity {
 
     private String smbProtoText() {
         return "SMB 协议：" + Config.SMB_PROTO_NAMES[Config.getSmbProtocol(this)];
+    }
+
+    private String localText() {
+        return "本地存储：" + (Config.isLocalHidden(this) ? "隐藏" : "显示");
     }
 
     private String continueText() {

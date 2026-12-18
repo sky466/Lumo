@@ -224,6 +224,7 @@ public class Config {
      */
     private static final String KEY_CONTINUE = "continue_watch";
     private static final String KEY_CONTINUE_ENABLED = "continue_enabled";
+    private static final String KEY_HIDE_LOCAL = "hide_local";
     private static final int CONTINUE_MAX = 8;
 
     public static class ContinueItem {
@@ -267,6 +268,17 @@ public class Config {
     public static void setContinueEnabled(Context ctx, boolean v) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_CONTINUE_ENABLED, v).apply();
+    }
+
+    /** 隐藏本地存储：首页卡片 + 后端选片本地源一起隐藏（设置里可关） */
+    public static boolean isLocalHidden(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_HIDE_LOCAL, false);
+    }
+
+    public static void setLocalHidden(Context ctx, boolean v) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_HIDE_LOCAL, v).apply();
     }
 
     public static synchronized void recordContinue(Context ctx, ContinueItem it) {

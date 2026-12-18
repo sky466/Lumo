@@ -209,6 +209,18 @@ public class BrowseActivity extends Activity {
             }
         });
 
+        // 本地文件/文件夹：长按（或菜单键）删除，带确认
+        listView.setLongClickable(true);
+        listView.setOnItemLongClickListener(new AdapterView.OnItemLongClickListener() {
+            @Override
+            public boolean onItemLongClick(AdapterView<?> parent, View view,
+                                           int position, long id) {
+                if (mode != 2) return false;
+                if (position < 0 || position >= items.size()) return true;
+                confirmDeleteLocal(items.get(position));
+                return true;
+            }
+        });
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
@@ -233,6 +245,73 @@ public class BrowseActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (mode == 2 && (keyCode == android.view.KeyEvent.KEYCODE_MENU
+                || keyCode == android.view.KeyEvent.KEYCODE_DEL
+                || keyCode == android.view.KeyEvent.KEYCODE_FORWARD_DEL)) {
+            int pos = listView == null ? -1 : listView.getSelectedItemPosition();
+            if (pos >= 0 && pos < items.size()) {
+                confirmDeleteLocal(items.get(pos));
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private void confirmDeleteLocal(final FileItem item) {
+        if (item == null || item.path == null) return;
+        String canon = canonical(item.path);
+        if (!isUnderLocalRoot(canon) || canon.equals(canonical(localRoot))) {
+            Toast.makeText(this, "这个位置不能删除", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("删除" + (item.isDirectory ? "文件夹" : "文件") + "？")
+                .setMessage(item.name + (item.isDirectory
+                        ? "\n文件夹里的所有内容会一起删掉，不可恢复。"
+                        : "\n删掉不可恢复。"))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        deleteLocal(item);
+                    }
+                })
+                .show();
+    }
+
+    private void deleteLocal(final FileItem item) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean ok = deleteRecursive(new java.io.File(item.path));
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(BrowseActivity.this,
+                                ok ? "已删除：" + item.name : "删除失败：" + item.name,
+                                Toast.LENGTH_SHORT).show();
+                        LogBus.mark("BROWSE", "delete local " + item.path + " ok=" + ok);
+                        searching = false;
+                        loadDir(currentPath);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private static boolean deleteRecursive(java.io.File f) {
+        if (f == null || !f.exists()) return false;
+        if (f.isDirectory()) {
+            java.io.File[] kids = f.listFiles();
+            if (kids != null) {
+                for (java.io.File k : kids) deleteRecursive(k);
+            }
+        }
+        return f.delete();
     }
 
     private void onItemClick(FileItem item, int position) {

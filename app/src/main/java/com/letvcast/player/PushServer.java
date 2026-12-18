@@ -299,6 +299,19 @@ public final class PushServer {
                     msg == null
                             ? "{\"ok\":true,\"msg\":\"已在电视上播放\"}"
                             : "{\"ok\":false,\"msg\":\"" + jsonEsc(msg) + "\"}");
+        } else if ("POST".equals(method) && "/api/delete-local".equals(path)) {
+            if (contentLength > 65536) {
+                respond(out, 413, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"内容过大\"}");
+                return;
+            }
+            String body = new String(readN(in, (int) contentLength), "UTF-8");
+            Map<String, String> form = parseForm(body);
+            String msg = deleteLocalPath(trim(form.get("path")));
+            respond(out, 200, "application/json; charset=utf-8",
+                    msg == null
+                            ? "{\"ok\":true,\"msg\":\"已删除\"}"
+                            : "{\"ok\":false,\"msg\":\"" + jsonEsc(msg) + "\"}");
         } else if ("POST".equals(method) && "/api/video".equals(path)) {
             if (contentLength <= 0) {
                 respond(out, 400, "application/json; charset=utf-8",
@@ -593,12 +606,36 @@ public final class PushServer {
     }
 
     /** 服务器列表 JSON（不含密码，与 Flux 后端一致） */
+    private static final String LOCAL_ID = "__local__";
+
+    private static Config.HistoryItem resolveServer(String id) {
+        if (LOCAL_ID.equals(id)) {
+            // 隐藏只是不显示入口，功能照常可用
+            Config.HistoryItem h = new Config.HistoryItem();
+            h.id = LOCAL_ID;
+            h.mode = 2;
+            h.name = "本地存储";
+            h.host = UsbStorage.internalVolume().path;
+            h.share = "";
+            h.user = "";
+            h.pass = "";
+            return h;
+        }
+        return Config.findHistory(appCtx, id);
+    }
+
     private static String serversJson() {
         StringBuilder sb = new StringBuilder("[");
+        // 隐藏只藏电视首页卡片，后端选片/影音列表照常显示本地存储
+        boolean hideLocal = false;
+        if (!hideLocal) sb.append("{\"id\":\"").append(LOCAL_ID)
+                .append("\",\"mode\":2,\"name\":\"本地存储\",\"host\":\"")
+                .append(jsonEsc(UsbStorage.internalVolume().path))
+                .append("\",\"share\":\"\",\"user\":\"\"}");
         java.util.List<Config.HistoryItem> list = Config.getHistory(appCtx);
         for (int i = 0; i < list.size(); i++) {
             Config.HistoryItem h = list.get(i);
-            if (i > 0) sb.append(',');
+            if (!hideLocal || i > 0) sb.append(',');
             sb.append("{\"id\":\"").append(jsonEsc(h.id)).append('"');
             sb.append(",\"mode\":").append(h.mode);
             sb.append(",\"name\":\"").append(jsonEsc(h.name)).append('"');
@@ -630,6 +667,11 @@ public final class PushServer {
 
     private static java.util.List<FileItem> listServer(Config.HistoryItem h,
                                                         String dir) throws Exception {
+        if (h.mode == 2) {
+            String root = h.host;
+            String d = (dir == null || dir.isEmpty()) ? root : dir;
+            return LocalClient.list(d, root);
+        }
         if (h.mode == 0) {
             SmbClient c = new SmbClient(h.host, h.share, h.user, h.pass);
             try {
@@ -670,7 +712,7 @@ public final class PushServer {
     }
 
     private static String browseJson(String id, String dir) {
-        Config.HistoryItem h = Config.findHistory(appCtx, id);
+        Config.HistoryItem h = resolveServer(id);
         if (h == null) return "{\"ok\":false,\"msg\":\"服务器不存在，先在影音页添加\"}";
         try {
             java.util.List<FileItem> items = listServer(h, dir);
@@ -707,7 +749,7 @@ public final class PushServer {
 
     /** 选片搜索：只搜当前目录这一层，名字包含关键字的文件/文件夹。 */
     private static String searchJson(String id, String q, String root) {
-        Config.HistoryItem h = Config.findHistory(appCtx, id);
+        Config.HistoryItem h = resolveServer(id);
         if (h == null) return "{\"ok\":false,\"msg\":\"服务器不存在，先在影音页添加\"}";
         String kw = q.trim().toLowerCase(java.util.Locale.ROOT);
         if (kw.isEmpty()) return "{\"ok\":false,\"msg\":\"先输入搜索关键字\"}";
@@ -751,7 +793,7 @@ public final class PushServer {
 
     /** 手机选片播放：与电视前端 BrowseActivity 同一套 intent（播放列表+字幕列表） */
     private static String playFromServer(String id, String path, String name) {
-        Config.HistoryItem h = Config.findHistory(appCtx, id);
+        Config.HistoryItem h = resolveServer(id);
         if (h == null) return "服务器不存在";
         if (path == null || path.isEmpty()) return "没选影片";
         try {
@@ -823,7 +865,8 @@ public final class PushServer {
                     ? new SmbClient(h.host, share, h.user, h.pass) : null;
             WebDavClient dav = h.mode == 1
                     ? new WebDavClient(h.host, h.user, h.pass) : null;
-            String fileUrl = smb != null ? smb.getFileUrl(playPath)
+            String fileUrl = h.mode == 2 ? playPath
+                    : smb != null ? smb.getFileUrl(playPath)
                     : dav.buildFileUrl(playPath);
             if (smb != null) smb.close();
             if (dav != null) dav.close();
@@ -846,7 +889,8 @@ public final class PushServer {
                         subs.add(f.name);
                     }
                     if (!isVideoName(f.name)) continue;
-                    String u = smb != null ? smb.getFileUrl(f.path)
+                    String u = h.mode == 2 ? f.path
+                            : smb != null ? smb.getFileUrl(f.path)
                             : dav.buildFileUrl(f.path);
                     if (playPath.equals(f.path)) index = urls.size();
                     urls.add(u);
@@ -891,6 +935,34 @@ public final class PushServer {
             LogBus.mark("PUSH", "phone pick fail: " + e);
             return "播放失败：" + e.getMessage();
         }
+    }
+
+    /** 删除本地文件/文件夹：只允许内部存储根之内、且不是根目录本身 */
+    private static String deleteLocalPath(String path) {
+        if (path == null || path.isEmpty()) return "没选文件";
+        try {
+            String root = new File(UsbStorage.internalVolume().path).getCanonicalPath();
+            File f = new File(path);
+            String canon = f.getCanonicalPath();
+            if (!canon.startsWith(root + "/")) return "这个位置不能删除";
+            if (!f.exists()) return "文件不存在";
+            boolean ok = deleteRecursive(f);
+            LogBus.mark("PUSH", "delete local " + canon + " ok=" + ok);
+            return ok ? null : "删除失败（可能被占用或无权限）";
+        } catch (Exception e) {
+            return "删除失败：" + e.getMessage();
+        }
+    }
+
+    private static boolean deleteRecursive(File f) {
+        if (f == null || !f.exists()) return false;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteRecursive(k);
+            }
+        }
+        return f.delete();
     }
 
     // ==================== 推影片播放（最大 2GB） ====================
@@ -1458,11 +1530,11 @@ public final class PushServer {
             + "if(!list.length)h='<div class=\"tip\">还没有服务器</div>';"
             + "for(var i=0;i<list.length;i++){var s=list[i];"
             + "h+='<div style=\"background:#10161d;border-radius:11px;padding:12px;margin-bottom:8px\">'"
-            + "+'<b>'+esc(s.name||s.host)+'</b> <span class=\"tip\">'+(s.mode==0?'SMB':'WebDAV')"
+            + "+'<b>'+esc(s.name||s.host)+'</b> <span class=\"tip\">'+(s.mode==0?'SMB':(s.mode==2?'本地':'WebDAV'))"
             + "+' · '+esc(s.host)+(s.share?' / '+esc(s.share):'')"
             + "+(s.user?' · '+esc(s.user):'')+'</span>'"
-            + "+'<div class=\"row\"><button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"editServer('+i+')\">编辑</button>'"
-            + "+'<button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"deleteServer('+i+')\">删除</button></div></div>';}"
+            + "+(s.mode==2?'</div>':'<div class=\"row\"><button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"editServer('+i+')\">编辑</button>'"
+            + "+'<button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"deleteServer('+i+')\">删除</button></div></div>');}"
             + "document.getElementById('srvList').innerHTML=h;})"
             + ".catch(function(){});}\n"
             + "var _pickPath='',_pickItems=[],_pickSearching=false,_pickStack=[];\n"
@@ -1475,7 +1547,7 @@ public final class PushServer {
             + "function loadPickServers(){fetch('/api/servers').then(function(r){return r.json();})"
             + ".then(function(list){var sel=document.getElementById('pickSrv');var cur=sel.value;"
             + "sel.innerHTML=list.map(function(s){return '<option value=\"'+esc(s.id)+'\">'"
-            + "+esc(s.name||s.host)+'（'+(s.mode==0?'SMB':'WebDAV')+'）</option>';}).join('');"
+            + "+esc(s.name||s.host)+'（'+(s.mode==0?'SMB':(s.mode==2?'本地':'WebDAV'))+'）</option>';}).join('');"
             + "if(cur)sel.value=cur;"
             + "if(!list.length){show('msg4','还没有服务器，先在影音页添加',false);return;}"
             + "loadPick();}).catch(function(e){show('msg4','加载失败：'+e,false);});}\n"
@@ -1515,9 +1587,12 @@ public final class PushServer {
             + "var size=(f.mtime?' · '+fmtDate(f.mtime):'')"
             + "+(f.dir?'':' · '+(f.size>1073741824?(f.size/1073741824).toFixed(2)+' GB'"
             + ":(f.size/1048576).toFixed(1)+' MB'));"
+            + "var isLocal=document.getElementById('pickSrv').value=='__local__';"
             + "h+='<div style=\"background:#10161d;border-radius:11px;padding:12px;margin-bottom:8px;cursor:pointer\" '"
             + "+'onclick=\"pickTap('+i+')\"><b>'+esc(f.name)+'</b> '"
-            + "+'<span class=\"tip\">'+tag+size+'</span></div>';}"
+            + "+'<span class=\"tip\">'+tag+size+'</span>'"
+            + "+(isLocal?' <button class=\"btn ghost\" style=\"width:auto;padding:4px 12px;margin:0;float:right\" '"
+            + "+'onclick=\"event.stopPropagation();pickDelete('+i+')\">删除</button>':'')+'</div>';}"
             + "document.getElementById('pickList').innerHTML="
             + "h||'<div class=\"tip\">没有可显示的项目</div>';}\n"
             + "function doSearch(){var q=document.getElementById('pickSearch').value.trim();"
@@ -1551,6 +1626,15 @@ public final class PushServer {
             + ".then(function(r){return r.json();})"
             + ".then(function(j){show('msg4',j.msg||(j.ok?'已播放':'失败'),j.ok);})"
             + ".catch(function(e){show('msg4','失败：'+e,false);});}\n"
+            + "function pickDelete(i){var f=_pickItems[i];if(!f)return;"
+            + "if(!confirm('删除「'+f.name+'」？'+(f.dir?'文件夹里所有内容一起删，':'' )+'不可恢复'))return;"
+            + "fetch('/api/delete-local',{method:'POST',"
+            + "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+            + "body:'path='+encodeURIComponent(f.path)})"
+            + ".then(function(r){return r.json();})"
+            + ".then(function(j){show('msg4',j.msg||(j.ok?'已删除':'删除失败'),j.ok);"
+            + "if(j.ok){_pickItems.splice(i,1);renderPick();}})"
+            + ".catch(function(e){show('msg4','删除失败：'+e,false);});}\n"
             + "function videoPicked(){var fs=document.getElementById('video').files;"
             + "var t='';for(var i=0;i<fs.length;i++)t+=fs[i].name+' · '"
             + "+(fs[i].size/1073741824).toFixed(2)+' GB<br>';"

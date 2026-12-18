@@ -590,6 +590,13 @@ public final class PushServer {
                 || n.endsWith(".rmvb") || n.endsWith(".rm");
     }
 
+    private static boolean isImageName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(java.util.Locale.ROOT);
+        return n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png")
+                || n.endsWith(".gif") || n.endsWith(".bmp") || n.endsWith(".webp");
+    }
+
     private static java.util.List<FileItem> listServer(Config.HistoryItem h,
                                                         String dir) throws Exception {
         if (h.mode == 0) {
@@ -655,6 +662,7 @@ public final class PushServer {
                 sb.append(",\"dir\":").append(f.isDirectory);
                 sb.append(",\"size\":").append(f.size);
                 sb.append(",\"video\":").append(!f.isDirectory && isVideoName(f.name));
+                sb.append(",\"image\":").append(!f.isDirectory && isImageName(f.name));
                 sb.append(",\"mtime\":").append(parseMtime(f.modified));
                 sb.append('}');
             }
@@ -667,7 +675,7 @@ public final class PushServer {
     }
 
     /**
-     * 选片搜索：从当前目录往下递归找名字包含关键字的影片/文件夹。
+     * 选片搜索：递归搜整个当前服务器，找名字包含关键字的文件/文件夹。
      * 上限：深度 6、扫 400 个目录、回 200 条、30 秒，防大库把后端拖死。
      */
     private static String searchJson(String id, String q, String root) {
@@ -679,7 +687,8 @@ public final class PushServer {
         java.util.ArrayList<FileItem> hits = new java.util.ArrayList<>();
         java.util.ArrayDeque<String[]> queue = new java.util.ArrayDeque<>();
         java.util.HashSet<String> visited = new java.util.HashSet<>();
-        queue.add(new String[]{root == null ? "" : root, "0"});
+        // 搜索整个当前服务器，不限当前目录
+        queue.add(new String[]{"", "0"});
         int scanned = 0;
         boolean truncated = false;
         while (!queue.isEmpty()) {
@@ -729,6 +738,7 @@ public final class PushServer {
             sb.append(",\"dir\":").append(f.isDirectory);
             sb.append(",\"size\":").append(f.size);
             sb.append(",\"video\":").append(!f.isDirectory && isVideoName(f.name));
+                sb.append(",\"image\":").append(!f.isDirectory && isImageName(f.name));
             sb.append(",\"mtime\":").append(parseMtime(f.modified));
             sb.append('}');
         }
@@ -756,6 +766,54 @@ public final class PushServer {
                 } else {
                     return "先进入一个共享文件夹再选片";
                 }
+            }
+            if (isImageName(name)) {
+                // 看图：与电视端 BrowseActivity.viewImage 同一套 intent（同目录左右翻页）
+                java.util.ArrayList<String> ipaths = new java.util.ArrayList<>();
+                java.util.ArrayList<String> inames = new java.util.ArrayList<>();
+                int iindex = -1;
+                try {
+                    Config.HistoryItem hh = new Config.HistoryItem();
+                    hh.mode = h.mode;
+                    hh.host = h.host;
+                    hh.share = share;
+                    hh.user = h.user;
+                    hh.pass = h.pass;
+                    for (FileItem f : listServer(hh, folder)) {
+                        if (f.isDirectory || !isImageName(f.name)) continue;
+                        if (f.path != null && f.path.equals(playPath)) iindex = ipaths.size();
+                        ipaths.add(f.path);
+                        inames.add(f.name);
+                    }
+                } catch (Exception ignored) {
+                }
+                if (ipaths.isEmpty()) {
+                    ipaths.add(playPath);
+                    inames.add(name);
+                    iindex = 0;
+                }
+                final Intent intent = new Intent(appCtx, ImageActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                intent.putExtra("mode", h.mode);
+                intent.putExtra("host", h.host);
+                intent.putExtra("share", share);
+                intent.putExtra("user", h.user);
+                intent.putExtra("pass", h.pass);
+                intent.putExtra("path", playPath);
+                intent.putExtra("name", name);
+                intent.putExtra("ilist", ipaths.toArray(new String[0]));
+                intent.putExtra("inames", inames.toArray(new String[0]));
+                intent.putExtra("iindex", iindex);
+                final String imgName = name;
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        appCtx.startActivity(intent);
+                        Toast.makeText(appCtx, "手机选片看图：" + imgName,
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+                return null;
             }
             SmbClient smb = h.mode == 0
                     ? new SmbClient(h.host, share, h.user, h.pass) : null;
@@ -1255,7 +1313,7 @@ public final class PushServer {
             + "<div class=\"row\"><button class=\"btn ghost\" onclick=\"pickUp()\">上一级</button>\n"
             + "<button class=\"btn ghost\" onclick=\"loadPick()\">刷新</button></div>\n"
             + "<label>当前目录</label><div class=\"tip\" id=\"pickPath\">/</div>\n"
-            + "<label>搜索影片（从当前目录往下找）</label>"
+            + "<label>搜索当前服务器文件</label>"
             + "<div class=\"row\"><input type=\"text\" id=\"pickSearch\" placeholder=\"输入片名关键字\" "
             + "style=\"flex:2\" onkeydown=\"if(event.key=='Enter')doSearch()\">"
             + "<button class=\"btn\" style=\"flex:1\" onclick=\"doSearch()\">搜索</button></div>\n"
@@ -1263,7 +1321,7 @@ public final class PushServer {
             + "<button class=\"btn ghost\" id=\"sortDate\" onclick=\"setPickSort('date')\">最新日期排序</button></div>\n"
             + "<div id=\"msg4\"></div>\n"
             + "<div id=\"pickList\" style=\"margin-top:12px\"></div>\n"
-            + "</div><div class=\"tip\">点文件夹进入，点影片电视直接播放（同目录自动成播放列表，可上一集/下一集）。</div>\n"
+            + "</div><div class=\"tip\">点文件夹进入，点影片电视直接播放，点图片电视看图（左右键翻页）。</div>\n"
             + "</section>\n"
             + "<section id=\"s-video\"><div class=\"card\">\n"
             + "<label>选择影片（可多选，排队上传，单个最大 2GB）</label>\n"
@@ -1416,7 +1474,7 @@ public final class PushServer {
             + "if(_pickSort=='date')return (b.f.mtime||0)-(a.f.mtime||0);"
             + "return a.f.name.localeCompare(b.f.name,'zh',{numeric:true});});"
             + "var h='';for(var k=0;k<arr.length;k++){var f=arr[k].f;var i=arr[k].i;"
-            + "var tag=f.dir?'文件夹':(f.video?'影片':'文件');"
+            + "var tag=f.dir?'文件夹':(f.video?'影片':(f.image?'图片':'文件'));"
             + "var size=(f.mtime?' · '+fmtDate(f.mtime):'')"
             + "+(f.dir?'':' · '+(f.size>1073741824?(f.size/1073741824).toFixed(2)+' GB'"
             + ":(f.size/1048576).toFixed(1)+' MB'));"
@@ -1430,7 +1488,7 @@ public final class PushServer {
             + "if(!q){loadPick();return;}"
             + "show('msg4','搜索中…（目录多时要等一会）',true);"
             + "fetch('/api/search?id='+encodeURIComponent(id)"
-            + "+'&q='+encodeURIComponent(q)+'&path='+encodeURIComponent(_pickPath))"
+            + "+'&q='+encodeURIComponent(q))"
             + ".then(function(r){return r.json();}).then(function(j){"
             + "if(!j.ok){show('msg4',j.msg||'搜索失败',false);return;}"
             + "_pickItems=j.items||[];"
@@ -1440,9 +1498,9 @@ public final class PushServer {
             + ".catch(function(e){show('msg4','搜索失败：'+e,false);});}\n"
             + "function pickTap(i){var f=_pickItems[i];if(!f)return;"
             + "if(f.dir){_pickPath=f.path;loadPick();return;}"
-            + "if(!f.video){show('msg4','这不是影片文件',false);return;}"
+            + "if(!f.video&&!f.image){show('msg4','这不是影片或图片文件',false);return;}"
             + "var id=document.getElementById('pickSrv').value;"
-            + "show('msg4','正在电视上播放：'+f.name,true);"
+            + "show('msg4',(f.image?'正在电视上看图：':'正在电视上播放：')+f.name,true);"
             + "fetch('/api/play',{method:'POST',"
             + "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
             + "body:'id='+encodeURIComponent(id)+'&path='+encodeURIComponent(f.path)"

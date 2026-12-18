@@ -78,10 +78,12 @@ dependencies {
     implementation 'tv.danmaku.ijk.media:ijkplayer-armv7a:0.8.8'
 }
 
-// release 无签名时默认构建失败；CI 产未签名包须显式 -PallowUnsignedRelease
+// release 无签名时默认构建失败；CI（无签名文件）自动产未签名包，
+// 本地显式 -PallowUnsignedRelease 也可以
 gradle.taskGraph.whenReady { graph ->
     def releaseTasks = ['assembleRelease', 'bundleRelease', 'packageRelease']
     if (!hasKeystore && !project.hasProperty('allowUnsignedRelease')
+            && System.getenv('CI') == null
             && graph.allTasks.any { releaseTasks.contains(it.name) }) {
         throw new GradleException(
                 'release 无签名：请配置 keystore.properties，或显式 -PallowUnsignedRelease 产未签名包')

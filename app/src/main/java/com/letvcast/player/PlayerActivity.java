@@ -76,7 +76,6 @@ public class PlayerActivity extends Activity {
     private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
     /** 缩放：单击循环用小档，长按列表给全（1×~4×） */
     private static final float[] ZOOM_ALL = {1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 4f};
-    private static final long TRIM_STEP_MS = 5000;      // 片头/片尾每次调整 5 秒
     private static final int MAX_AUTO_SWITCH_BEST = 1;  // 软件解码自动升级引擎只做一次
     /**
      * 画面比例（v1.47）：不再有「拉伸 / 裁切」这种破坏性档位。
@@ -766,21 +765,24 @@ public class PlayerActivity extends Activity {
         btnSpeed.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                cycleSpeed();
-                scheduleHide();
+                showSpeedPicker();
             }
         });
         btnEngine.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                int next = (engine + 1) % Config.ENGINE_COUNT;
-                resumePositionMs = pos();
-                LogBus.mark("P", "manual engine switch " + engine + " -> " + next
-                        + " at " + resumePositionMs + "ms");
-                switchEngine(next, true);
-                scheduleHide();
+                showEnginePicker();
             }
         });
+        View btnMore = findViewById(R.id.btn_more);
+        if (btnMore != null) {
+            btnMore.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showMoreMenu();
+                }
+            });
+        }
 
         findViewById(R.id.btn_prev).setOnClickListener(new View.OnClickListener() {
             @Override
@@ -798,36 +800,14 @@ public class PlayerActivity extends Activity {
         findViewById(R.id.btn_aspect).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                aspectMode = (aspectMode + 1) % ASPECT_NAMES.length;
-                Config.setAspect(PlayerActivity.this, aspectMode);
-                applyVideoLayout();
-                showHud("比例 " + ASPECT_NAMES[aspectMode]);
-                refreshPlaybackInfo();
-                scheduleHide();
+                showAspectPicker();
             }
         });
         // 长按旋转：直接选 0/90/180/270，不用一下一下转（遥控器按住 OK 也算长按）
         Ui.bindLong(findViewById(R.id.btn_rotate), new Runnable() {
             @Override
             public void run() {
-                // v1.41：旋转只有一种语义 —— 原画面转过去，像素大小一点不变。
-                // 「适应屏幕 / 铺满屏幕」两档删掉了：那两档必然要缩放，和需求冲突。
-                String[] names = {"不旋转", "90°", "180°", "270°"};
-                int cur = rotationDeg / 90;
-                showChoice("画面旋转", "当前 " + rotationDeg + "°", names, cur,
-                        new Choice() {
-                            @Override
-                            public void onPick(int index) {
-                                rotationDeg = (index * 90) % 360;
-                                if (rotationDeg != 0 && !canRotate()) {
-                                    showHud(rotateBlockedReason());
-                                    rotationDeg = 0;
-                                }
-                                applyVideoLayout();
-                                refreshPlaybackInfo();
-                                if (rotationDeg != 0 || useTexture) showHud("旋转 " + rotationDeg + "°");
-                            }
-                        });
+                showRotatePicker();
             }
         });
 
@@ -924,31 +904,13 @@ public class PlayerActivity extends Activity {
         Ui.bindLong(findViewById(R.id.btn_aspect), new Runnable() {
             @Override
             public void run() {
-                showChoice("画面比例", "当前 " + ASPECT_NAMES[aspectMode], ASPECT_NAMES, aspectMode,
-                        new Choice() {
-                            @Override
-                            public void onPick(int index) {
-                                aspectMode = index;
-                                Config.setAspect(PlayerActivity.this, aspectMode);
-                                applyVideoLayout();
-                                refreshPlaybackInfo();
-                                showHud("比例 " + ASPECT_NAMES[aspectMode]);
-                            }
-                        });
+                showAspectPicker();
             }
         });
         Ui.bindLong(btnEngine, new Runnable() {
             @Override
             public void run() {
-                showChoice("播放引擎", "当前 " + engineName(), Config.ENGINE_NAMES, engine,
-                        new Choice() {
-                            @Override
-                            public void onPick(int index) {
-                                if (index == engine) return;
-                                resumePositionMs = pos();
-                                switchEngine(index, true);
-                            }
-                        });
+                showEnginePicker();
             }
         });
         setRepeatingSeek(findViewById(R.id.btn_rew), -SEEK_STEP_MS);
@@ -1258,6 +1220,102 @@ public class PlayerActivity extends Activity {
         dialog.show();
     }
 
+    private void showAspectPicker() {
+        showChoice("画面比例", "当前 " + ASPECT_NAMES[aspectMode], ASPECT_NAMES, aspectMode,
+                new Choice() {
+                    @Override
+                    public void onPick(int index) {
+                        aspectMode = index;
+                        Config.setAspect(PlayerActivity.this, aspectMode);
+                        applyVideoLayout();
+                        refreshPlaybackInfo();
+                        showHud("比例 " + ASPECT_NAMES[aspectMode]);
+                    }
+                });
+    }
+
+    private void showEnginePicker() {
+        showChoice("播放引擎", "当前 " + engineName(), Config.ENGINE_NAMES, engine,
+                new Choice() {
+                    @Override
+                    public void onPick(int index) {
+                        if (index == engine) return;
+                        resumePositionMs = pos();
+                        LogBus.mark("P", "manual engine switch " + engine
+                                + " -> " + index + " at " + resumePositionMs + "ms");
+                        switchEngine(index, true);
+                    }
+                });
+    }
+
+    private void showRotatePicker() {
+        String[] names = {"不旋转", "90°", "180°", "270°"};
+        int cur = rotationDeg / 90;
+        showChoice("画面旋转", "当前 " + rotationDeg + "°", names, cur,
+                new Choice() {
+                    @Override
+                    public void onPick(int index) {
+                        rotationDeg = (index * 90) % 360;
+                        if (rotationDeg != 0 && !canRotate()) {
+                            showHud(rotateBlockedReason());
+                            rotationDeg = 0;
+                        }
+                        applyVideoLayout();
+                        refreshPlaybackInfo();
+                        if (rotationDeg != 0 || useTexture) {
+                            showHud("旋转 " + rotationDeg + "°");
+                        }
+                    }
+                });
+    }
+
+    /** 「更多」菜单：次要功能收在这里，导航栏只留常用项 */
+    private void showMoreMenu() {
+        String[] names = {
+                "播放引擎（" + engineName() + "）",
+                "画面比例（" + ASPECT_NAMES[aspectMode] + "）",
+                "画面旋转（" + rotationDeg + "°）",
+                "画面缩放",
+                "连播下一集（" + (autoNext ? "开" : "关") + "）",
+                "播放信息",
+                "日志"
+        };
+        showChoice("更多", null, names, -1, new Choice() {
+            @Override
+            public void onPick(int index) {
+                switch (index) {
+                    case 0:
+                        showEnginePicker();
+                        break;
+                    case 1:
+                        showAspectPicker();
+                        break;
+                    case 2:
+                        showRotatePicker();
+                        break;
+                    case 3:
+                        zoomPicker().run();
+                        break;
+                    case 4: {
+                        View b = findViewById(R.id.btn_loop);
+                        if (b != null) b.performClick();
+                        break;
+                    }
+                    case 5:
+                        toggleInfoPanel();
+                        break;
+                    case 6: {
+                        View b = findViewById(R.id.btn_log);
+                        if (b != null) b.performClick();
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        });
+    }
+
     private void showSpeedPicker() {
         String[] names = new String[SPEEDS.length];
         for (int i = 0; i < SPEEDS.length; i++) {
@@ -1330,16 +1388,6 @@ public class PlayerActivity extends Activity {
                 return false;   // 让单击照常生效（长按后由 suppressSeekClick 抑制）
             }
         });
-    }
-
-    private void cycleSpeed() {
-        if (!engineSupportsRate()) {
-            showHud("此引擎不支持变速");
-            return;
-        }
-        speedIndex = (speedIndex + 1) % SPEEDS.length;
-        applySpeed(SPEEDS[speedIndex]);
-        btnSpeed.setText("速度 " + speedLabel());
     }
 
     /** 当前引擎能不能真的改播放速率 */
@@ -1456,62 +1504,53 @@ public class PlayerActivity extends Activity {
         final Runnable refresh = new Runnable() {
             @Override
             public void run() {
-                info.setText("片头跳过 " + (introSkipMs / 1000) + " 秒\n片尾跳过 "
-                        + (outroSkipMs / 1000) + " 秒");
+                long p = pos();
+                long d = dur();
+                info.setText("当前进度 " + formatTime(p)
+                        + (d > 0 ? " / " + formatTime(d) : "")
+                        + "\n片头跳过 " + (introSkipMs / 1000) + " 秒"
+                        + "\n片尾跳过 " + (outroSkipMs / 1000) + " 秒");
             }
         };
 
         Ui.gap(this, root, 14);
-        TextView introMinus = Ui.ghost(this, "片头 −5s");
-        introMinus.setOnClickListener(new View.OnClickListener() {
+        TextView markIntro = Ui.primary(this, "标记当前为片头结束");
+        markIntro.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                introSkipMs = Math.max(0, introSkipMs - TRIM_STEP_MS);
+                long p = pos();
+                if (p <= 0) {
+                    showToast("还没开始播放，不能标记");
+                    return;
+                }
+                introSkipMs = p;
                 Config.setIntroSkipMs(PlayerActivity.this, folderKey, introSkipMs);
-                doSeek(introSkipMs);
                 refresh.run();
                 refreshPlaybackInfo();
+                showToast("已标记：每集跳过片头 " + (introSkipMs / 1000) + " 秒");
             }
         });
-        TextView introPlus = Ui.ghost(this, "片头 +5s");
-        introPlus.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                introSkipMs = introSkipMs + TRIM_STEP_MS;
-                long d = dur();
-                if (d > 10000 && introSkipMs > d - 5000) introSkipMs = d - 5000;
-                Config.setIntroSkipMs(PlayerActivity.this, folderKey, introSkipMs);
-                doSeek(introSkipMs);
-                refresh.run();
-                refreshPlaybackInfo();
-            }
-        });
-        root.addView(Ui.row(this, introMinus, introPlus, 12));
+        root.addView(markIntro);
 
         Ui.gap(this, root, 10);
-        TextView outroMinus = Ui.ghost(this, "片尾 −5s");
-        outroMinus.setOnClickListener(new View.OnClickListener() {
+        TextView markOutro = Ui.primary(this, "标记当前为片尾开始");
+        markOutro.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                outroSkipMs = Math.max(0, outroSkipMs - TRIM_STEP_MS);
-                Config.setOutroSkipMs(PlayerActivity.this, folderKey, outroSkipMs);
-                refresh.run();
-                refreshPlaybackInfo();
-            }
-        });
-        TextView outroPlus = Ui.ghost(this, "片尾 +5s");
-        outroPlus.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                outroSkipMs = outroSkipMs + TRIM_STEP_MS;
+                long p = pos();
                 long d = dur();
-                if (d > 10000 && outroSkipMs > d - 5000) outroSkipMs = d - 5000;
+                if (d <= 0 || p <= 0 || p >= d) {
+                    showToast("拿不到总时长，不能标记片尾");
+                    return;
+                }
+                outroSkipMs = d - p;
                 Config.setOutroSkipMs(PlayerActivity.this, folderKey, outroSkipMs);
                 refresh.run();
                 refreshPlaybackInfo();
+                showToast("已标记：每集提前 " + (outroSkipMs / 1000) + " 秒跳片尾");
             }
         });
-        root.addView(Ui.row(this, outroMinus, outroPlus, 12));
+        root.addView(markOutro);
 
         if (choiceDialog != null && choiceDialog.isShowing()) choiceDialog.dismiss();
         final Dialog dialog = Ui.dialog(this, root, 0.46);
@@ -1544,9 +1583,8 @@ public class PlayerActivity extends Activity {
         refresh.run();
         dialog.show();
         Ui.relayout(this, dialog, 0.46);
-        if (introPlus != null && !isInTouchModeCompat(dialog)) introPlus.requestFocus();
+        if (!isInTouchModeCompat(dialog)) markIntro.requestFocus();
     }
-
     private boolean isInTouchModeCompat(Dialog d) {
         try {
             return d != null && d.getWindow() != null && d.getWindow().getDecorView().isInTouchMode();
@@ -3225,7 +3263,17 @@ public class PlayerActivity extends Activity {
         if (mode == Config.RENDER_TEXTURE) return true;
         if (mode == Config.RENDER_SURFACE) return false;
         // 自动：有旋转或放大才上 TextureView，其余时间交给 SurfaceView（硬件叠加，最省）
-        return rotationDeg != 0 || zoom > 1.001f || Math.abs(panX) > 0.5f || Math.abs(panY) > 0.5f;
+        if (rotationDeg != 0 || zoom > 1.001f
+                || Math.abs(panX) > 0.5f || Math.abs(panY) > 0.5f) return true;
+        // 极米 GMUI / Amlogic 安卓 8：MediaCodec 硬解直通 SurfaceView 叠加层
+        // 有声无画（解码器在出帧、首帧信号也来，但叠加层不显示，看门狗救不了）。
+        // 安卓 6+ 硬解/系统解码改走 TextureView（GPU 合成）即可显示；
+        // 老电视（安卓 4.3）保持 SurfaceView，那边叠加层正常且最省。
+        if (android.os.Build.VERSION.SDK_INT >= 23
+                && (engine == Config.ENGINE_IJK_HW || engine == Config.ENGINE_MP)) {
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -3492,7 +3540,12 @@ public class PlayerActivity extends Activity {
         mp.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 15000000L);
         mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L);
         mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 1024L * 1024L * 8L);
-        mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L);
+        mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", hw ? 1L : 5L);
+        if (!hw) {
+            // 软解减负：跳环路滤波（画质略降，帧率明显回升），多线程解码
+            mp.setOption(IjkMediaPlayer.OPT_CATEGORY_CODEC, "skip_loop_filter", 48L);
+            mp.setOption(IjkMediaPlayer.OPT_CATEGORY_CODEC, "threads", 0L);
+        }
         mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 1L);
         // 变速需要 soundtouch 做变速不变调
         mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "soundtouch", 1L);

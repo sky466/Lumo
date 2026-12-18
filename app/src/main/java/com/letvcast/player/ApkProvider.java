@@ -11,7 +11,7 @@ import java.io.FileNotFoundException;
 
 /**
  * 把后端上传的 APK 以 content:// 形式交给系统安装器。
- * 只暴露 filesDir/apks 下的文件，路径穿越一律拒绝。
+ * 只暴露 filesDir/apks 与 Download/lumo-install.apk，路径穿越一律拒绝。
  * 不引 AndroidX FileProvider，自己写最小实现（API18 可用）。
  */
 public class ApkProvider extends ContentProvider {
@@ -26,6 +26,17 @@ public class ApkProvider extends ContentProvider {
         if (name == null || name.contains("/") || name.contains("\\")
                 || name.contains("..")) {
             throw new FileNotFoundException("bad name");
+        }
+        // 后端原始上传落在公共 Download/lumo-install.apk，优先认这个
+        if ("lumo-install.apk".equals(name)) {
+            try {
+                File dl = new File(android.os.Environment
+                        .getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS),
+                        "lumo-install.apk");
+                if (dl.isFile()) return dl;
+            } catch (Throwable ignored) {
+            }
         }
         File dir = new File(getContext().getFilesDir(), "apks");
         File f = new File(dir, name);

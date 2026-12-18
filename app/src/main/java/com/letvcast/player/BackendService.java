@@ -8,7 +8,7 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
 
-/** 手机后端常驻服务：推链接 / 装应用 / 看日志（PushServer）。 */
+/** 手机后端常驻服务：选片 / 推影片 / 装应用 / 看日志（PushServer）。 */
 public class BackendService extends Service {
 
     public static void start(Context ctx) {

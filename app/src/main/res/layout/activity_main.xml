@@ -289,4 +289,58 @@
         </LinearLayout>
     </ScrollView>
 
+    <!-- 手机后端（v1.59）：扫码选片/推影片/装应用，点开大二维码+开关 -->
+    <LinearLayout
+        android:id="@+id/backend_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/card_section"
+        android:padding="14dp"
+        android:layout_marginTop="16dp"
+        android:focusable="true"
+        android:clickable="true">
+
+        <ImageView
+            android:id="@+id/backend_qr"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:background="#FFFFFF"
+            android:padding="4dp" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:layout_marginLeft="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="手机扫码打开后端"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/backend_url"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text=""
+                android:textSize="15sp"
+                android:textColor="@color/accent_light" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="选片 · 推影片 · 装应用 · 看日志"
+                android:textSize="13sp"
+                android:textColor="@color/text_tertiary" />
+        </LinearLayout>
+    </LinearLayout>
+
 </LinearLayout>

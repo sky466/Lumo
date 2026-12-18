@@ -120,6 +120,10 @@ public class Smb2Client {
 
     /** 签名/加密用的会话密钥（SMB2.1 直接当签名密钥，SMB3 需要先 KDF 派生） */
     private volatile byte[] signingKey;
+    /** 备选签名密钥：macOS 等服务器可能忽略 EncryptedRandomSessionKey，
+     *  仍用 SessionBaseKey 当 ExportedSessionKey 签名；校验失败时试它，
+     *  通过就切换（仍是密码派生的密钥，不是放弃校验）。 */
+    private volatile byte[] altSigningKey;
     private boolean signing;
 
     private final byte[] clientGuid = new byte[16];
@@ -548,14 +552,22 @@ public class Smb2Client {
         if (dialect >= DIALECT_300) {
             signingKey = kdf(sessionKeyRaw, "SMB2AESCMAC", "SmbSign");
             Arrays.fill(sessionKeyRaw, (byte) 0);
+            if (altSessionKeyRaw != null) {
+                altSigningKey = kdf(altSessionKeyRaw, "SMB2AESCMAC", "SmbSign");
+                Arrays.fill(altSessionKeyRaw, (byte) 0);
+                altSessionKeyRaw = null;
+            }
         } else {
             signingKey = sessionKeyRaw;
+            altSigningKey = altSessionKeyRaw;
+            altSessionKeyRaw = null;
         }
         signing = signingKey != null && signingKey.length >= 16;
         sessionKeyRaw = null;
     }
 
     private byte[] sessionKeyRaw;
+    private byte[] altSessionKeyRaw;
 
     /** SPNEGO NegTokenInit 包装 32 字节 NTLMSSP Type1 */
     private static byte[] spnegoType1(byte[] type1) {
@@ -679,6 +691,7 @@ public class Smb2Client {
             RNG.nextBytes(randomKey);
             exportedSessionKey = randomKey;
             sessionKeyRaw = randomKey;
+            altSessionKeyRaw = Arrays.copyOf(sessionBaseKey, sessionBaseKey.length);
         } else {
             exportedSessionKey = null;
             sessionKeyRaw = sessionBaseKey;
@@ -1053,8 +1066,16 @@ public class Smb2Client {
                 if (sign) {
                     // 已建立签名密钥：响应必须带签名且验证通过，否则整条会话不可信
                     if ((le32(resp, 16) & FLAGS_SIGNED) == 0 || !verifyServerSignature(resp, key)) {
-                        closeQuietly();
-                        throw new IOException("SMB 响应签名校验失败，连接已断开");
+                        byte[] alt = altSigningKey;
+                        if (alt != null && verifyServerSignature(resp, alt)) {
+                            // 服务器实际用 SessionBaseKey 签名（忽略随机会话密钥）：
+                            // 切换到备选密钥继续，后续请求也用它签名
+                            signingKey = alt;
+                            altSigningKey = null;
+                        } else {
+                            closeQuietly();
+                            throw new IOException("SMB 响应签名校验失败，连接已断开");
+                        }
                     }
                 }
                 if (statusOf(resp) != STATUS_PENDING) return resp;

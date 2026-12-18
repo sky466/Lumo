@@ -214,11 +214,28 @@ public class SmbClient {
             protoInfo = d.dialectName() + "（SMB3 签名被拒，已自动降级）";
             return d;
         } catch (IOException e) {
+            boolean sigFail = c.negotiatedDialect() >= 0x0300
+                    && e.getMessage() != null && e.getMessage().contains("签名校验失败");
             try {
                 c.close();
             } catch (Throwable ignored) {
             }
-            throw e;
+            if (!sigFail) throw e;
+            // SMB3 签名校验不过（如 macOS 签名实现差异）→ 退回 2.1 再试，
+            // 2.1 同样带签名校验，不是放弃完整性保护
+            Smb2Client d = new Smb2Client(host, port, share, user, pass, 0x0210);
+            try {
+                d.connect();
+                d.list("");
+            } catch (IOException e2) {
+                try {
+                    d.close();
+                } catch (Throwable ignored) {
+                }
+                throw e2;
+            }
+            protoInfo = d.dialectName() + "（SMB3 签名校验失败，已自动降级）";
+            return d;
         }
     }
 
@@ -358,8 +375,41 @@ public class SmbClient {
         return listSmb1(p);
     }
 
-    /** 测试连接（能列出共享根目录即视为通过） */
+    /** 列出主机上的共享（共享名留空时用，jcifs 枚举，隐藏 $ 结尾的系统共享） */
+    public List<FileItem> listShares() throws Exception {
+        String hostPart = host;
+        if (hostPart.contains(":") && !hostPart.startsWith("[")) {
+            hostPart = "[" + hostPart + "]";
+        }
+        String url = "smb://" + hostPart + (port != 445 ? ":" + port : "") + "/";
+        SmbFile dir = new SmbFile(url, getAuth());
+        SmbFile[] children = dir.listFiles();
+        if (children == null) {
+            throw new Exception("无法列出共享，请检查地址、账号或权限");
+        }
+        List<FileItem> items = new ArrayList<>();
+        for (SmbFile f : children) {
+            String name = f.getName();
+            if (name == null || name.isEmpty()) continue;
+            if (name.endsWith("/")) name = name.substring(0, name.length() - 1);
+            if (name.endsWith("$")) continue;
+            items.add(new FileItem(name, name, true, 0, ""));
+        }
+        return items;
+    }
+
+    public boolean hasShare() {
+        return share != null && !share.isEmpty();
+    }
+
+    /** 测试连接（能列出共享根目录即视为通过；共享名空则能列出共享即通过） */
     public void testConnection() throws Exception {
+        if (!hasShare()) {
+            if (listShares().isEmpty()) {
+                throw new Exception("这台主机上没有可访问的共享");
+            }
+            return;
+        }
         if (smb2Allowed()) {
             try {
                 withSmb2Retry(new Smb2Op<Void>() {

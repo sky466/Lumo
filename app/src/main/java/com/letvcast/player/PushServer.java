@@ -31,9 +31,12 @@ import java.util.concurrent.Semaphore;
 
 /**
  * 局域网后端（手机浏览器打开电视地址即可用）：
- *  1. 推链接 —— smb:// / http(s):// / 本地路径，推到电视直接播放；
- *  2. 导入安装包 —— 手机上传 APK，电视弹出系统安装界面；
- *  3. 日志 —— 实时看 LogBus 日志，可复制/清空。
+ *  1. 影音 —— 添加/编辑/删除 SMB、WebDAV 服务器，同步到前端服务器列表
+ *     （与 Flux 影音库后端「影音」页签同一套）；
+ *  2. 选片 —— 手机浏览服务器目录，点影片电视直接播放（带同目录播放列表）；
+ *  3. 推影片 —— 手机上传影片（最大 2GB）到电视并播放；
+ *  4. 导入安装包 —— 手机上传 APK，电视弹出系统安装界面；
+ *  5. 日志 —— 实时看 LogBus 日志，可复制/清空。
  *
  * 无鉴权：和 Flux 推送页一样按「局域网自用」设计，端口固定 8426。
  * 只绑局域网使用，不要把端口映射到公网。
@@ -42,6 +45,7 @@ public final class PushServer {
 
     public static final int PORT = 8426;
     private static final long MAX_APK_BYTES = 512L * 1024 * 1024;
+    private static final long MAX_VIDEO_BYTES = 2L * 1024 * 1024 * 1024;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
 
     private static volatile boolean running = false;
@@ -219,7 +223,13 @@ public final class PushServer {
             LogBus.clearAbnormal();
             LogBus.mark("PUSH", "logs cleared from web backend");
             respond(out, 200, "application/json; charset=utf-8", "{\"ok\":true}");
-        } else if ("POST".equals(method) && "/api/push".equals(path)) {
+        } else if ("GET".equals(method)
+                && ("/api/servers".equals(path) || "/libraryservers".equals(path))) {
+            respond(out, 200, "application/json; charset=utf-8", serversJson());
+        } else if ("POST".equals(method)
+                && ("/api/servers/add".equals(path) || "/addserver".equals(path)
+                || "/api/servers/edit".equals(path) || "/editserver".equals(path)
+                || "/api/servers/delete".equals(path) || "/deleteserver".equals(path))) {
             if (contentLength > 65536) {
                 respond(out, 413, "application/json; charset=utf-8",
                         "{\"ok\":false,\"msg\":\"内容过大\"}");
@@ -227,20 +237,91 @@ public final class PushServer {
             }
             String body = new String(readN(in, (int) contentLength), "UTF-8");
             Map<String, String> form = parseForm(body);
-            String msg = play(form.get("url"), form.get("name"),
-                    form.get("user"), form.get("pass"));
+            String msg;
+            String okText;
+            if (path.endsWith("add") || path.equals("/addserver")) {
+                msg = addServer(form);
+                okText = "已添加到服务器列表";
+            } else if (path.endsWith("edit") || path.equals("/editserver")) {
+                msg = editServer(form);
+                okText = "已保存修改";
+            } else {
+                msg = deleteServer(form);
+                okText = "已删除服务器";
+            }
             if (msg == null) {
-                respond(out, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+                respond(out, 200, "application/json; charset=utf-8",
+                        "{\"ok\":true,\"msg\":\"" + okText + "\"}");
             } else {
                 respond(out, 200, "application/json; charset=utf-8",
                         "{\"ok\":false,\"msg\":\"" + jsonEsc(msg) + "\"}");
             }
-        } else if ("POST".equals(method) && "/api/upload".equals(path)) {
-            String ctype = headers.get("content-type");
-            String boundary = boundaryOf(ctype);
-            if (boundary == null || contentLength <= 0) {
+        } else if ("GET".equals(method) && "/api/browse".equals(path)) {
+            String id = param(query, "id");
+            String dir = param(query, "path");
+            respond(out, 200, "application/json; charset=utf-8",
+                    browseJson(id == null ? "" : id, dir == null ? "" : dir));
+        } else if ("GET".equals(method) && "/api/search".equals(path)) {
+            String id = param(query, "id");
+            String kw = param(query, "q");
+            String dir = param(query, "path");
+            respond(out, 200, "application/json; charset=utf-8",
+                    searchJson(id == null ? "" : id, kw == null ? "" : kw,
+                            dir == null ? "" : dir));
+        } else if ("POST".equals(method) && "/api/play".equals(path)) {
+            if (contentLength > 65536) {
+                respond(out, 413, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"内容过大\"}");
+                return;
+            }
+            String body = new String(readN(in, (int) contentLength), "UTF-8");
+            Map<String, String> form = parseForm(body);
+            String msg = playFromServer(trim(form.get("id")),
+                    trim(form.get("path")), trim(form.get("name")));
+            respond(out, 200, "application/json; charset=utf-8",
+                    msg == null
+                            ? "{\"ok\":true,\"msg\":\"已在电视上播放\"}"
+                            : "{\"ok\":false,\"msg\":\"" + jsonEsc(msg) + "\"}");
+        } else if ("POST".equals(method) && "/api/video".equals(path)) {
+            if (contentLength <= 0) {
                 respond(out, 400, "application/json; charset=utf-8",
-                        "{\"ok\":false,\"msg\":\"不是 multipart 上传\"}");
+                        "{\"ok\":false,\"msg\":\"没收到文件\"}");
+                return;
+            }
+            if (contentLength > MAX_VIDEO_BYTES) {
+                respond(out, 413, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"影片超过 2GB 上限\"}");
+                return;
+            }
+            String name = param(query, "name");
+            File video = receiveVideo(in, contentLength,
+                    name == null ? "video.mp4" : name);
+            if (video == null) {
+                respond(out, 200, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"影片接收失败或电视空间不足\"}");
+                return;
+            }
+            playLocalFile(video);
+            respond(out, 200, "application/json; charset=utf-8",
+                    "{\"ok\":true,\"msg\":\"已上传，电视开始播放："
+                            + jsonEsc(video.getName()) + "\"}");
+        } else if ("POST".equals(method) && "/api/upload/retry".equals(path)) {
+            drain(in, contentLength);
+            File apk = installFile();
+            if (apk == null || !apk.isFile() || apk.length() < 1000) {
+                respond(out, 200, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"没有待安装的安装包，先上传\"}");
+                return;
+            }
+            String msg = install(apk);
+            respond(out, 200, "application/json; charset=utf-8",
+                    msg == null
+                            ? "{\"ok\":true,\"msg\":\"已在电视上弹出安装界面\"}"
+                            : "{\"ok\":false,\"msg\":\"" + jsonEsc(msg) + "\"}");
+        } else if ("POST".equals(method) && "/api/upload".equals(path)) {
+            if (contentLength <= 0) {
+                respond(out, 400, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"没收到文件\"}");
                 return;
             }
             if (contentLength > MAX_APK_BYTES + 1024 * 1024) {
@@ -248,16 +329,32 @@ public final class PushServer {
                         "{\"ok\":false,\"msg\":\"安装包超过 512MB\"}");
                 return;
             }
-            File apk = receiveApk(in, boundary, contentLength);
+            String ctype = headers.get("content-type");
+            String boundary = boundaryOf(ctype);
+            File apk;
+            if (boundary != null) {
+                apk = receiveApk(in, boundary, contentLength);
+            } else {
+                // Flux 同款原始上传：文件本体直接 POST，不走 multipart，
+                // 手机浏览器选什么文件都能传，服务端校验是不是真安装包
+                apk = receiveRawApk(in, contentLength);
+            }
             if (apk == null) {
                 respond(out, 200, "application/json; charset=utf-8",
-                        "{\"ok\":false,\"msg\":\"没收到 .apk 文件\"}");
+                        "{\"ok\":false,\"msg\":\"没收到安装包文件\"}");
+                return;
+            }
+            String info = apkInfo(apk);
+            if (info == null) {
+                apk.delete();
+                respond(out, 200, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"这不是有效的 APK 安装包\"}");
                 return;
             }
             String msg = install(apk);
             if (msg == null) {
                 respond(out, 200, "application/json; charset=utf-8",
-                        "{\"ok\":true,\"msg\":\"已在电视上弹出安装界面\"}");
+                        "{\"ok\":true,\"msg\":\"已弹出安装界面：" + jsonEsc(info) + "\"}");
             } else {
                 respond(out, 200, "application/json; charset=utf-8",
                         "{\"ok\":false,\"msg\":\"" + jsonEsc(msg) + "\"}");
@@ -364,129 +461,541 @@ public final class PushServer {
                 .replace("\n", " ").replace("\r", " ");
     }
 
-    // ==================== 推链接播放 ====================
+    // ==================== 影音服务器（Flux 影音库后端同款） ====================
 
-    /** @return null 成功；非 null 是给手机看的错误说明 */
-    private static String play(String rawUrl, String name, String user, String pass) {
-        if (rawUrl == null || rawUrl.trim().isEmpty()) return "链接为空";
-        String u = rawUrl.trim();
-        // 有些分享链接带引号/空格，容错剥掉
-        if ((u.startsWith("\"") && u.endsWith("\"")) || (u.startsWith("'") && u.endsWith("'"))) {
-            u = u.substring(1, u.length() - 1).trim();
-        }
-        Intent intent = new Intent(appCtx, PlayerActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        String lower = u.toLowerCase(java.util.Locale.US);
-        try {
-            if (lower.startsWith("smb://")) {
-                String[] cred = stripUserInfo(u);
-                String clean = cred[0];
-                if (user == null || user.isEmpty()) user = cred[1];
-                if (pass == null || pass.isEmpty()) pass = cred[2];
-                String[] p = SmbClient.parseUrl(clean);
-                if (p == null) return "SMB 链接格式不对，应为 smb://主机/共享/路径";
-                intent.putExtra("mode", 0);
-                intent.putExtra("url", clean);
-                intent.putExtra("host", p[0] + ("445".equals(p[1]) ? "" : ":" + p[1]));
-                intent.putExtra("share", p[2]);
-                intent.putExtra("folder", parentOf(p[3]));
-                if (name == null || name.isEmpty()) name = fileNameOf(p[3]);
-            } else if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                String[] cred = stripUserInfo(u);
-                String clean = cred[0];
-                if (user == null || user.isEmpty()) user = cred[1];
-                if (pass == null || pass.isEmpty()) pass = cred[2];
-                java.net.URL url = new java.net.URL(clean);
-                intent.putExtra("mode", 1);
-                intent.putExtra("url", clean);
-                int port = url.getPort() > 0 ? url.getPort()
-                        : ("https".equals(url.getProtocol()) ? 443 : 80);
-                intent.putExtra("host", url.getProtocol() + "://" + url.getHost()
-                        + ((port == 80 || port == 443) ? "" : ":" + port));
-                intent.putExtra("folder", parentOf(url.getPath()));
-                if (name == null || name.isEmpty()) name = fileNameOf(url.getPath());
-            } else if (lower.startsWith("file://")) {
-                String path = Uri.parse(u).getPath();
-                if (path == null || path.isEmpty()) return "本地路径无效";
-                intent.putExtra("mode", 2);
-                intent.putExtra("url", path);
-                intent.putExtra("folder", parentOf(path));
-                if (name == null || name.isEmpty()) name = fileNameOf(path);
-            } else if (u.startsWith("/")) {
-                intent.putExtra("mode", 2);
-                intent.putExtra("url", u);
-                intent.putExtra("folder", parentOf(u));
-                if (name == null || name.isEmpty()) name = fileNameOf(u);
-            } else {
-                return "只支持 smb://、http(s):// 或电视本地路径";
+    public static final String ACTION_SERVERS_CHANGED =
+            "com.letvcast.player.SERVERS_CHANGED";
+
+    private static String trim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    /**
+     * 地址容错，与 Flux 后端一致：
+     * SMB 接受 smb://主机/共享、主机/共享、\\主机\共享；WebDAV 没写协议自动补 http://。
+     * @return {host, share}，host 为空表示无效
+     */
+    private static String[] normalizeServer(int mode, String host, String share) {
+        host = trim(host);
+        share = trim(share);
+        if (mode == 0) {
+            String h = host.replace('\\', '/');
+            if (h.toLowerCase(java.util.Locale.US).startsWith("smb://")) h = h.substring(6);
+            while (h.startsWith("/")) h = h.substring(1);
+            int slash = h.indexOf('/');
+            if (slash >= 0) {
+                if (share.isEmpty()) {
+                    String tail = h.substring(slash + 1);
+                    int s2 = tail.indexOf('/');
+                    share = s2 >= 0 ? tail.substring(0, s2) : tail;
+                }
+                h = h.substring(0, slash);
             }
-        } catch (Exception e) {
-            return "链接解析失败：" + e.getMessage();
+            host = h;
+        } else {
+            if (!host.startsWith("http://") && !host.startsWith("https://")) {
+                host = "http://" + host;
+            }
+            share = "";
         }
-        intent.putExtra("name", name == null ? "" : name);
-        intent.putExtra("user", user == null ? "" : user);
-        intent.putExtra("pass", pass == null ? "" : pass);
-        final String showName = name;
+        return new String[]{host, share};
+    }
+
+    private static void notifyServersChanged(final String toast) {
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
-                try {
-                    appCtx.startActivity(intent);
-                    Toast.makeText(appCtx, "手机推送：" + showName, Toast.LENGTH_SHORT).show();
-                } catch (Throwable t) {
-                    LogBus.mark("PUSH", "start player fail: " + t);
+                if (toast != null) {
+                    Toast.makeText(appCtx, toast, Toast.LENGTH_SHORT).show();
                 }
+                Intent i = new Intent(ACTION_SERVERS_CHANGED);
+                i.setPackage(appCtx.getPackageName());
+                appCtx.sendBroadcast(i);
             }
         });
-        LogBus.mark("PUSH", "push play name=" + name);
+    }
+
+    /** @return null 成功；非 null 错误说明 */
+    private static String addServer(Map<String, String> form) {
+        int mode = "1".equals(trim(form.get("mode"))) ? 1 : 0;
+        if (trim(form.get("host")).isEmpty()) return "请填写地址";
+        String[] hs = normalizeServer(mode, form.get("host"), form.get("share"));
+        if (hs[0].isEmpty()) return "地址无效";
+        String name = trim(form.get("name"));
+        Config.addHistory(appCtx, name, mode, hs[0], hs[1],
+                trim(form.get("user")),
+                form.get("pass") == null ? "" : form.get("pass"));
+        LogBus.mark("PUSH", "server added mode=" + mode + " host=" + hs[0]);
+        notifyServersChanged("已添加服务器：" + (name.isEmpty() ? hs[0] : name));
         return null;
     }
 
-    /** smb://user:pass@host/... → {cleanUrl, user, pass} */
-    private static String[] stripUserInfo(String u) {
-        int schemeEnd = u.indexOf("://");
-        if (schemeEnd < 0) return new String[]{u, "", ""};
-        int authStart = schemeEnd + 3;
-        int slash = u.indexOf('/', authStart);
-        int at = u.lastIndexOf('@', slash < 0 ? u.length() : slash);
-        if (at < authStart) return new String[]{u, "", ""};
-        String userInfo = u.substring(authStart, at);
-        String user = userInfo;
-        String pass = "";
-        int colon = userInfo.indexOf(':');
-        if (colon >= 0) {
-            user = userInfo.substring(0, colon);
-            pass = userInfo.substring(colon + 1);
+    /** 编辑服务器（密码留空 = 不改原密码），与 Flux 后端一致 */
+    private static String editServer(Map<String, String> form) {
+        String id = trim(form.get("id"));
+        if (id.isEmpty()) return "记录不存在";
+        int mode = "1".equals(trim(form.get("mode"))) ? 1 : 0;
+        if (trim(form.get("host")).isEmpty()) return "请填写地址";
+        String[] hs = normalizeServer(mode, form.get("host"), form.get("share"));
+        if (hs[0].isEmpty()) return "地址无效";
+        String pass = form.get("pass") == null ? "" : form.get("pass");
+        if (pass.isEmpty()) {
+            Config.HistoryItem cur = Config.findHistory(appCtx, id);
+            if (cur == null) return "这条记录已被删除";
+            pass = cur.pass == null ? "" : cur.pass;
         }
-        try {
-            user = URLDecoder.decode(user, "UTF-8");
-            pass = URLDecoder.decode(pass, "UTF-8");
-        } catch (Exception ignored) {
-        }
-        return new String[]{u.substring(0, authStart) + u.substring(at + 1), user, pass};
+        boolean ok = Config.updateHistoryById(appCtx, id, trim(form.get("name")),
+                mode, hs[0], hs[1], trim(form.get("user")), pass);
+        if (!ok) return "这条记录已被删除，未保存";
+        LogBus.mark("PUSH", "server edited host=" + hs[0]);
+        notifyServersChanged(null);
+        return null;
     }
 
-    private static String parentOf(String path) {
-        if (path == null) return "";
-        int i = path.lastIndexOf('/');
-        return i > 0 ? path.substring(0, i) : "";
+    private static String deleteServer(Map<String, String> form) {
+        String id = trim(form.get("id"));
+        if (id.isEmpty() || !Config.historyExists(appCtx, id)) return "记录不存在";
+        Config.removeHistoryById(appCtx, id);
+        LogBus.mark("PUSH", "server deleted id=" + id);
+        notifyServersChanged(null);
+        return null;
     }
 
-    private static String fileNameOf(String path) {
-        if (path == null || path.isEmpty()) return "推送播放";
-        String p = path;
-        int q = p.indexOf('?');
-        if (q >= 0) p = p.substring(0, q);
-        int i = p.lastIndexOf('/');
-        String n = i >= 0 ? p.substring(i + 1) : p;
-        try {
-            n = URLDecoder.decode(n, "UTF-8");
-        } catch (Exception ignored) {
+    /** 服务器列表 JSON（不含密码，与 Flux 后端一致） */
+    private static String serversJson() {
+        StringBuilder sb = new StringBuilder("[");
+        java.util.List<Config.HistoryItem> list = Config.getHistory(appCtx);
+        for (int i = 0; i < list.size(); i++) {
+            Config.HistoryItem h = list.get(i);
+            if (i > 0) sb.append(',');
+            sb.append("{\"id\":\"").append(jsonEsc(h.id)).append('"');
+            sb.append(",\"mode\":").append(h.mode);
+            sb.append(",\"name\":\"").append(jsonEsc(h.name)).append('"');
+            sb.append(",\"host\":\"").append(jsonEsc(h.host)).append('"');
+            sb.append(",\"share\":\"").append(jsonEsc(h.share)).append('"');
+            sb.append(",\"user\":\"").append(jsonEsc(h.user)).append("\"}");
         }
-        return n.isEmpty() ? "推送播放" : n;
+        return sb.append(']').toString();
+    }
+
+    // ==================== 手机选片 ====================
+
+    private static boolean isVideoName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(java.util.Locale.US);
+        return n.endsWith(".mp4") || n.endsWith(".mkv") || n.endsWith(".avi")
+                || n.endsWith(".mov") || n.endsWith(".flv") || n.endsWith(".ts")
+                || n.endsWith(".m4v") || n.endsWith(".3gp") || n.endsWith(".wmv")
+                || n.endsWith(".webm") || n.endsWith(".mpg") || n.endsWith(".mpeg")
+                || n.endsWith(".rmvb") || n.endsWith(".rm");
+    }
+
+    private static java.util.List<FileItem> listServer(Config.HistoryItem h,
+                                                        String dir) throws Exception {
+        if (h.mode == 0) {
+            SmbClient c = new SmbClient(h.host, h.share, h.user, h.pass);
+            try {
+                if (!c.hasShare() && (dir == null || dir.isEmpty())) {
+                    return c.listShares();
+                }
+                return c.list(dir == null ? "" : dir);
+            } finally {
+                c.close();
+            }
+        }
+        WebDavClient c = new WebDavClient(h.host, h.user, h.pass);
+        try {
+            return c.list(dir == null ? "" : dir);
+        } finally {
+            c.close();
+        }
+    }
+
+    /** SMB 给 yyyy-MM-dd HH:mm，WebDAV 给 RFC1123，统一成毫秒时间戳供前端排序 */
+    private static long parseMtime(String modified) {
+        if (modified == null || modified.trim().isEmpty()) return 0;
+        String m = modified.trim();
+        String[] fmts = {"yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm:ss", "EEE, dd MMM yyyy HH:mm:ss zzz",
+                "EEE, dd MMM yyyy HH:mm:ss 'GMT'"};
+        for (String fmt : fmts) {
+            try {
+                java.text.SimpleDateFormat sdf =
+                        new java.text.SimpleDateFormat(fmt, java.util.Locale.US);
+                if (fmt.contains("GMT")) sdf.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+                java.util.Date d = sdf.parse(m);
+                if (d != null) return d.getTime();
+            } catch (Throwable ignored) {
+            }
+        }
+        return 0;
+    }
+
+    private static String browseJson(String id, String dir) {
+        Config.HistoryItem h = Config.findHistory(appCtx, id);
+        if (h == null) return "{\"ok\":false,\"msg\":\"服务器不存在，先在影音页添加\"}";
+        try {
+            java.util.List<FileItem> items = listServer(h, dir);
+            java.util.Collections.sort(items, new java.util.Comparator<FileItem>() {
+                @Override
+                public int compare(FileItem a, FileItem b) {
+                    if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+                    String an = a.name == null ? "" : a.name;
+                    String bn = b.name == null ? "" : b.name;
+                    return an.compareToIgnoreCase(bn);
+                }
+            });
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"ok\":true,\"path\":\"").append(jsonEsc(dir)).append("\",\"items\":[");
+            for (int i = 0; i < items.size(); i++) {
+                FileItem f = items.get(i);
+                if (i > 0) sb.append(',');
+                sb.append("{\"name\":\"").append(jsonEsc(f.name)).append('"');
+                sb.append(",\"path\":\"").append(jsonEsc(f.path)).append('"');
+                sb.append(",\"dir\":").append(f.isDirectory);
+                sb.append(",\"size\":").append(f.size);
+                sb.append(",\"video\":").append(!f.isDirectory && isVideoName(f.name));
+                sb.append(",\"mtime\":").append(parseMtime(f.modified));
+                sb.append('}');
+            }
+            return sb.append("]}").toString();
+        } catch (Exception e) {
+            LogBus.mark("PUSH", "browse fail: " + e);
+            return "{\"ok\":false,\"msg\":\""
+                    + jsonEsc(e.getMessage() == null ? "连接失败" : e.getMessage()) + "\"}";
+        }
+    }
+
+    /**
+     * 选片搜索：从当前目录往下递归找名字包含关键字的影片/文件夹。
+     * 上限：深度 6、扫 400 个目录、回 200 条、30 秒，防大库把后端拖死。
+     */
+    private static String searchJson(String id, String q, String root) {
+        Config.HistoryItem h = Config.findHistory(appCtx, id);
+        if (h == null) return "{\"ok\":false,\"msg\":\"服务器不存在，先在影音页添加\"}";
+        String kw = q.trim().toLowerCase(java.util.Locale.ROOT);
+        if (kw.isEmpty()) return "{\"ok\":false,\"msg\":\"先输入搜索关键字\"}";
+        long deadline = System.currentTimeMillis() + 30000;
+        java.util.ArrayList<FileItem> hits = new java.util.ArrayList<>();
+        java.util.ArrayDeque<String[]> queue = new java.util.ArrayDeque<>();
+        java.util.HashSet<String> visited = new java.util.HashSet<>();
+        queue.add(new String[]{root == null ? "" : root, "0"});
+        int scanned = 0;
+        boolean truncated = false;
+        while (!queue.isEmpty()) {
+            if (hits.size() >= 200 || scanned >= 400
+                    || System.currentTimeMillis() > deadline) {
+                truncated = true;
+                break;
+            }
+            String[] cur = queue.poll();
+            String dir = cur[0];
+            int depth = Integer.parseInt(cur[1]);
+            if (!visited.add(dir)) continue;
+            scanned++;
+            java.util.List<FileItem> items;
+            try {
+                items = listServer(h, dir);
+            } catch (Exception e) {
+                continue;
+            }
+            for (FileItem f : items) {
+                if (f.name != null
+                        && f.name.toLowerCase(java.util.Locale.ROOT).contains(kw)) {
+                    hits.add(f);
+                    if (hits.size() >= 200) break;
+                }
+                if (f.isDirectory && depth < 6) {
+                    queue.add(new String[]{f.path, String.valueOf(depth + 1)});
+                }
+            }
+        }
+        java.util.Collections.sort(hits, new java.util.Comparator<FileItem>() {
+            @Override
+            public int compare(FileItem a, FileItem b) {
+                if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+                return String.valueOf(a.name).compareToIgnoreCase(String.valueOf(b.name));
+            }
+        });
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"ok\":true,\"scanned\":").append(scanned);
+        sb.append(",\"truncated\":").append(truncated);
+        sb.append(",\"items\":[");
+        for (int i = 0; i < hits.size(); i++) {
+            FileItem f = hits.get(i);
+            if (i > 0) sb.append(',');
+            sb.append("{\"name\":\"").append(jsonEsc(f.name)).append('"');
+            sb.append(",\"path\":\"").append(jsonEsc(f.path)).append('"');
+            sb.append(",\"dir\":").append(f.isDirectory);
+            sb.append(",\"size\":").append(f.size);
+            sb.append(",\"video\":").append(!f.isDirectory && isVideoName(f.name));
+            sb.append(",\"mtime\":").append(parseMtime(f.modified));
+            sb.append('}');
+        }
+        return sb.append("]}").toString();
+    }
+
+    /** 手机选片播放：与电视前端 BrowseActivity 同一套 intent（播放列表+字幕列表） */
+    private static String playFromServer(String id, String path, String name) {
+        Config.HistoryItem h = Config.findHistory(appCtx, id);
+        if (h == null) return "服务器不存在";
+        if (path == null || path.isEmpty()) return "没选影片";
+        try {
+            int slash = path.lastIndexOf('/');
+            String folder = slash > 0 ? path.substring(0, slash) : "";
+            // SMB 共享名留空时 path 第一段是共享名，播放要把共享拆出来
+            String share = h.share == null ? "" : h.share;
+            String playPath = path;
+            if (h.mode == 0 && share.isEmpty()) {
+                int s1 = path.indexOf('/');
+                if (s1 > 0) {
+                    share = path.substring(0, s1);
+                    playPath = path.substring(s1 + 1);
+                    int s2 = playPath.lastIndexOf('/');
+                    folder = s2 > 0 ? playPath.substring(0, s2) : "";
+                } else {
+                    return "先进入一个共享文件夹再选片";
+                }
+            }
+            SmbClient smb = h.mode == 0
+                    ? new SmbClient(h.host, share, h.user, h.pass) : null;
+            WebDavClient dav = h.mode == 1
+                    ? new WebDavClient(h.host, h.user, h.pass) : null;
+            String fileUrl = smb != null ? smb.getFileUrl(playPath)
+                    : dav.buildFileUrl(playPath);
+            java.util.ArrayList<String> urls = new java.util.ArrayList<>();
+            java.util.ArrayList<String> names = new java.util.ArrayList<>();
+            java.util.ArrayList<String> subs = new java.util.ArrayList<>();
+            int index = -1;
+            try {
+                Config.HistoryItem hh = new Config.HistoryItem();
+                hh.mode = h.mode;
+                hh.host = h.host;
+                hh.share = share;
+                hh.user = h.user;
+                hh.pass = h.pass;
+                for (FileItem f : listServer(hh, folder)) {
+                    if (f.isDirectory || f.name == null) continue;
+                    String lower = f.name.toLowerCase(java.util.Locale.US);
+                    if (lower.endsWith(".srt") || lower.endsWith(".ass")
+                            || lower.endsWith(".ssa") || lower.endsWith(".vtt")) {
+                        subs.add(f.name);
+                    }
+                    if (!isVideoName(f.name)) continue;
+                    String u = smb != null ? smb.getFileUrl(f.path)
+                            : dav.buildFileUrl(f.path);
+                    if (playPath.equals(f.path)) index = urls.size();
+                    urls.add(u);
+                    names.add(f.name);
+                }
+            } catch (Exception ignored) {
+                // 列目录失败不挡播放，单集播
+            }
+            if (index < 0) {
+                urls.clear();
+                names.clear();
+                urls.add(fileUrl);
+                names.add(name);
+                index = 0;
+            }
+            final Intent intent = new Intent(appCtx, PlayerActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.putExtra("url", fileUrl);
+            intent.putExtra("name", name);
+            intent.putExtra("mode", h.mode);
+            intent.putExtra("user", h.user == null ? "" : h.user);
+            intent.putExtra("pass", h.pass == null ? "" : h.pass);
+            intent.putExtra("folder", folder);
+            intent.putExtra("host", h.host);
+            intent.putExtra("share", share);
+            intent.putExtra("sublist", subs.toArray(new String[0]));
+            intent.putExtra("plist", urls.toArray(new String[0]));
+            intent.putExtra("pnames", names.toArray(new String[0]));
+            intent.putExtra("pindex", index);
+            final String show = name;
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    appCtx.startActivity(intent);
+                    Toast.makeText(appCtx, "手机选片：" + show,
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+            LogBus.mark("PUSH", "phone pick play " + name);
+            return null;
+        } catch (Exception e) {
+            LogBus.mark("PUSH", "phone pick fail: " + e);
+            return "播放失败：" + e.getMessage();
+        }
+    }
+
+    // ==================== 推影片播放（最大 2GB） ====================
+
+    private static File receiveVideo(BufferedInputStream in, long total, String name)
+            throws IOException {
+        String safe = name.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]", "_");
+        if (safe.isEmpty() || safe.startsWith(".")) safe = "video.mp4";
+        File dir = null;
+        try {
+            if (android.os.Environment.MEDIA_MOUNTED.equals(
+                    android.os.Environment.getExternalStorageState())) {
+                File dl = android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS);
+                dir = new File(dl, "LumoVideo");
+                if (!probeWritable(dir)) dir = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (dir == null) {
+            dir = new File(appCtx.getFilesDir(), "videos");
+            if (!dir.exists()) dir.mkdirs();
+        }
+        // 空间不够直接拒，别传一半写坏
+        try {
+            android.os.StatFs fs = new android.os.StatFs(dir.getAbsolutePath());
+            long free = (long) fs.getAvailableBlocks() * fs.getBlockSize();
+            if (free < total + 50L * 1024 * 1024) {
+                LogBus.mark("PUSH", "video no space free=" + free + " need=" + total);
+                return null;
+            }
+        } catch (Throwable ignored) {
+        }
+        File outFile = new File(dir, safe);
+        FileOutputStream fos = new FileOutputStream(outFile);
+        long written = 0;
+        try {
+            byte[] buf = new byte[65536];
+            long left = total;
+            while (left > 0) {
+                int r = in.read(buf, 0, (int) Math.min(buf.length, left));
+                if (r < 0) break;
+                fos.write(buf, 0, r);
+                written += r;
+                left -= r;
+            }
+        } finally {
+            try {
+                fos.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        LogBus.mark("PUSH", "video received " + safe + " " + written + "/" + total);
+        if (written < total) {
+            outFile.delete();
+            return null;
+        }
+        outFile.setReadable(true, false);
+        return outFile;
+    }
+
+    private static void playLocalFile(final File video) {
+        final Intent intent = new Intent(appCtx, PlayerActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        intent.putExtra("url", video.getAbsolutePath());
+        intent.putExtra("name", video.getName());
+        intent.putExtra("mode", 2);
+        intent.putExtra("user", "");
+        intent.putExtra("pass", "");
+        intent.putExtra("folder", video.getParent() == null ? "" : video.getParent());
+        intent.putExtra("host", "");
+        intent.putExtra("share", "");
+        intent.putExtra("plist", new String[]{video.getAbsolutePath()});
+        intent.putExtra("pnames", new String[]{video.getName()});
+        intent.putExtra("pindex", 0);
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                appCtx.startActivity(intent);
+                Toast.makeText(appCtx, "手机推送影片：" + video.getName(),
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     // ==================== 上传 APK 安装 ====================
+
+    /** 目录真能写才算数（安卓 8 没写存储权限时 mkdirs 成功、写文件才抛异常） */
+    private static boolean probeWritable(File dir) {
+        try {
+            if (dir == null) return false;
+            if (!dir.isDirectory() && !dir.mkdirs()) return false;
+            File probe = new File(dir, ".lumo-write-probe");
+            FileOutputStream fos = new FileOutputStream(probe);
+            fos.write(1);
+            fos.close();
+            probe.delete();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 安装包固定落点：优先公共 Download（安装器读得到），不行退私有目录 */
+    private static File installFile() {
+        try {
+            if (android.os.Environment.MEDIA_MOUNTED.equals(
+                    android.os.Environment.getExternalStorageState())) {
+                File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS);
+                if (probeWritable(dir)) {
+                    return new File(dir, "lumo-install.apk");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        File dir = new File(appCtx.getFilesDir(), "apks");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, "lumo-install.apk");
+    }
+
+    /** 原始上传：请求体就是 APK 本体，边收边写盘，校验 PK 头 */
+    private static File receiveRawApk(BufferedInputStream in, long total)
+            throws IOException {
+        File outFile = installFile();
+        FileOutputStream fos = new FileOutputStream(outFile);
+        long written = 0;
+        boolean pk = false;
+        try {
+            byte[] buf = new byte[16384];
+            long left = total;
+            while (left > 0) {
+                int r = in.read(buf, 0, (int) Math.min(buf.length, left));
+                if (r < 0) break;
+                if (written == 0 && r >= 2) {
+                    pk = buf[0] == 'P' && buf[1] == 'K';
+                }
+                fos.write(buf, 0, r);
+                written += r;
+                left -= r;
+                if (written > MAX_APK_BYTES) break;
+            }
+        } finally {
+            try {
+                fos.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        LogBus.mark("PUSH", "apk raw received " + written + " bytes pk=" + pk);
+        if (!pk || written < 1000) {
+            outFile.delete();
+            return null;
+        }
+        outFile.setReadable(true, false);
+        return outFile;
+    }
+
+    /** @return "包名 v版本"；不是有效安装包返回 null */
+    private static String apkInfo(File apk) {
+        try {
+            android.content.pm.PackageInfo info = appCtx.getPackageManager()
+                    .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+            if (info == null || info.packageName == null) return null;
+            return info.packageName
+                    + (info.versionName == null ? "" : " v" + info.versionName);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 
     private static String boundaryOf(String contentType) {
         if (contentType == null) return null;
@@ -658,7 +1167,7 @@ public final class PushServer {
                         Toast.makeText(appCtx,
                                 "请先允许 Lumo 安装未知应用，再重新上传",
                                 Toast.LENGTH_LONG).show();
-                        err[0] = "电视需要先授权「安装未知应用」，已打开设置页，授权后重新上传";
+                        err[0] = "电视需要先授权「安装未知应用」，已打开设置页；授权后点本页「已授权，重新安装」，不用重新上传";
                         return;
                     }
                     Uri uri = Uri.parse("content://com.letvcast.player.apk/"
@@ -695,7 +1204,7 @@ public final class PushServer {
             + "*{box-sizing:border-box}body{margin:0;font-family:-apple-system,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;background:#101418;color:#e8edf2}\n"
             + "header{padding:18px 16px 6px}h1{font-size:20px;margin:0}.sub{color:#8b96a3;font-size:13px;margin-top:4px}\n"
             + "nav{display:flex;gap:8px;padding:14px 16px 0}\n"
-            + "nav button{flex:1;padding:11px;border:0;border-radius:10px;background:#1c232c;color:#aeb9c6;font-size:15px}\n"
+            + "nav button{flex:1;padding:11px 2px;font-size:14px;border:0;border-radius:10px;background:#1c232c;color:#aeb9c6}\n"
             + "nav button.on{background:#2f7cf6;color:#fff}\n"
             + "main{padding:16px}section{display:none}section.on{display:block}\n"
             + ".card{background:#171e26;border-radius:14px;padding:16px;margin-bottom:14px}\n"
@@ -713,32 +1222,67 @@ public final class PushServer {
             + "pre{background:#0b0f13;border-radius:12px;padding:12px;font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-all;max-height:62vh;overflow:auto}\n"
             + ".chk{display:flex;align-items:center;gap:8px;font-size:14px;color:#aeb9c6;margin-top:12px}\n"
             + "</style></head><body>\n"
-            + "<header><h1>Lumo 后端</h1><div class=\"sub\">推链接播放 · 导入安装包 · 看日志（局域网自用）</div></header>\n"
+            + "<header><h1>Lumo 后端</h1><div class=\"sub\">影音服务器 · 手机选片 · 推影片 · 导入安装包 · 看日志（局域网自用）</div></header>\n"
             + "<nav>\n"
-            + "<button id=\"t-push\" class=\"on\" onclick=\"tab('push')\">推链接</button>\n"
+             + "<button id=\"t-lib\" class=\"on\" onclick=\"tab('lib')\">影音</button>\n"
+            + "<button id=\"t-pick\" onclick=\"tab('pick')\">选片</button>\n"
+            + "<button id=\"t-video\" onclick=\"tab('video')\">推影片</button>\n"
             + "<button id=\"t-apk\" onclick=\"tab('apk')\">装应用</button>\n"
             + "<button id=\"t-log\" onclick=\"tab('log')\">日志</button>\n"
             + "</nav>\n"
             + "<main>\n"
-            + "<section id=\"s-push\" class=\"on\"><div class=\"card\">\n"
-            + "<label>视频链接（smb:// / http(s):// / 电视本地路径）</label>\n"
-            + "<textarea id=\"url\" placeholder=\"smb://192.168.1.2/共享/电影.mkv\"></textarea>\n"
-            + "<div class=\"row\"><button class=\"btn ghost\" onclick=\"paste()\">粘贴</button>\n"
-            + "<button class=\"btn ghost\" onclick=\"document.getElementById('url').value=''\">清空</button></div>\n"
-            + "<label>名称（可空）</label><input type=\"text\" id=\"name\" placeholder=\"自动取文件名\">\n"
-            + "<label>账号（可空，链接里带了就不用填）</label><input type=\"text\" id=\"user\" autocomplete=\"off\">\n"
-            + "<label>密码（可空）</label><input type=\"password\" id=\"pass\" autocomplete=\"off\">\n"
-            + "<button class=\"btn\" onclick=\"push()\">推到电视播放</button>\n"
-            + "<div id=\"msg\"></div>\n"
-            + "</div><div class=\"tip\">支持 SMB 共享直链、WebDAV/直链 http(s) 地址、电视本地路径（如 /mnt/usb/...）。推过去电视立即播放。</div>\n"
+            + "<section id=\"s-lib\" class=\"on\"><div class=\"card\">\n"
+            + "<label>添加影音服务器（填完添加到电视服务器列表，点卡片即可连接）</label>\n"
+            + "<div class=\"row\"><button class=\"btn\" id=\"srvTabSmb\" style=\"margin-top:0\" onclick=\"srvMode(0)\">SMB</button>\n"
+            + "<button class=\"btn ghost\" id=\"srvTabDav\" style=\"margin-top:0\" onclick=\"srvMode(1)\">WebDAV</button></div>\n"
+            + "<label>名称（可空）</label><input type=\"text\" id=\"srvName\" placeholder=\"如 客厅 NAS\">\n"
+            + "<label>地址</label><input type=\"text\" id=\"srvHost\" placeholder=\"如 192.168.1.2\">\n"
+            + "<div id=\"srvShareRow\"><label>共享文件夹名（可空，不填进去再选）</label>"
+            + "<input type=\"text\" id=\"srvShare\"></div>\n"
+            + "<label>用户名（可空）</label><input type=\"text\" id=\"srvUser\" autocomplete=\"off\">\n"
+            + "<label>密码（可空）</label><input type=\"password\" id=\"srvPass\" autocomplete=\"off\">\n"
+            + "<div class=\"row\"><button class=\"btn\" onclick=\"addServer()\">添加</button>\n"
+            + "<button class=\"btn ghost\" id=\"srvSave\" style=\"opacity:.45\" onclick=\"saveServer()\">保存</button></div>\n"
+            + "<button class=\"btn ghost\" id=\"srvCancel\" style=\"display:none\" onclick=\"cancelEdit()\">取消编辑</button>\n"
+            + "<div id=\"msg3\"></div>\n"
+            + "</div><div class=\"card\">\n"
+            + "<label>服务器列表</label><div id=\"srvList\"></div>\n"
+            + "</div></section>\n"
+            + "<section id=\"s-pick\"><div class=\"card\">\n"
+            + "<label>服务器</label><select id=\"pickSrv\" onchange=\"pickServer()\" "
+            + "style=\"width:100%;padding:12px;border:1px solid #2a343f;border-radius:10px;"
+            + "background:#10161d;color:#e8edf2;font-size:15px\"></select>\n"
+            + "<div class=\"row\"><button class=\"btn ghost\" onclick=\"pickUp()\">上一级</button>\n"
+            + "<button class=\"btn ghost\" onclick=\"loadPick()\">刷新</button></div>\n"
+            + "<label>当前目录</label><div class=\"tip\" id=\"pickPath\">/</div>\n"
+            + "<label>搜索影片（从当前目录往下找）</label>"
+            + "<div class=\"row\"><input type=\"text\" id=\"pickSearch\" placeholder=\"输入片名关键字\" "
+            + "style=\"flex:2\" onkeydown=\"if(event.key=='Enter')doSearch()\">"
+            + "<button class=\"btn\" style=\"flex:1\" onclick=\"doSearch()\">搜索</button></div>\n"
+            + "<div class=\"row\"><button class=\"btn ghost\" id=\"sortName\" onclick=\"setPickSort('name')\">按名称排序</button>\n"
+            + "<button class=\"btn ghost\" id=\"sortDate\" onclick=\"setPickSort('date')\">最新日期排序</button></div>\n"
+            + "<div id=\"msg4\"></div>\n"
+            + "<div id=\"pickList\" style=\"margin-top:12px\"></div>\n"
+            + "</div><div class=\"tip\">点文件夹进入，点影片电视直接播放（同目录自动成播放列表，可上一集/下一集）。</div>\n"
+            + "</section>\n"
+            + "<section id=\"s-video\"><div class=\"card\">\n"
+            + "<label>选择影片（可多选，排队上传，单个最大 2GB）</label>\n"
+            + "<input type=\"file\" id=\"video\" multiple accept=\"video/*\" onchange=\"videoPicked()\" style=\"width:100%;padding:12px 0\">\n"
+            + "<div class=\"tip\" id=\"videoInfo\"></div>\n"
+            + "<progress id=\"vprog\" max=\"100\" value=\"0\"></progress>\n"
+            + "<button class=\"btn\" onclick=\"uploadVideos()\">上传并在电视上播放</button>\n"
+            + "<div id=\"msg5\"></div>\n"
+            + "</div><div class=\"tip\">影片存在电视 Download/LumoVideo 文件夹，上传完自动播放；多选时逐个上传、逐个播放，最后一个播完停在它上面。</div>\n"
             + "</section>\n"
             + "<section id=\"s-apk\"><div class=\"card\">\n"
             + "<label>选择 APK 安装包</label>\n"
-            + "<input type=\"file\" id=\"apk\" accept=\".apk,application/vnd.android.package-archive\" style=\"width:100%;padding:12px 0\">\n"
+            + "<input type=\"file\" id=\"apk\" onchange=\"apkPicked()\" style=\"width:100%;padding:12px 0\">\n"
+            + "<div class=\"tip\" id=\"apkInfo\"></div>\n"
             + "<progress id=\"prog\" max=\"100\" value=\"0\"></progress>\n"
             + "<button class=\"btn\" onclick=\"upload()\">上传并在电视上安装</button>\n"
+            + "<button class=\"btn ghost\" onclick=\"retryInstall()\">已授权，重新安装</button>\n"
             + "<div id=\"msg2\"></div>\n"
-            + "</div><div class=\"tip\">上传完成后电视会弹出系统安装界面，用遥控器确认即可。只保留最近 3 个安装包。Android 8 以上第一次要先在电视上授权「安装未知应用」。</div>\n"
+            + "</div><div class=\"tip\">上传完成后电视会弹出系统安装界面，用遥控器确认即可。安装包存在电视 Download/lumo-install.apk，下次上传覆盖。Android 8 以上第一次要先在电视上授权「安装未知应用」，授权后点「已授权，重新安装」不用重新上传。</div>\n"
             + "</section>\n"
             + "<section id=\"s-log\"><div class=\"card\">\n"
             + "<div class=\"row\" style=\"margin-top:0\">\n"
@@ -751,38 +1295,31 @@ public final class PushServer {
             + "</div></section>\n"
             + "</main>\n"
             + "<script>\n"
-            + "function tab(id){['push','apk','log'].forEach(function(k){\n"
+            + "function tab(id){['lib','pick','video','apk','log'].forEach(function(k){\n"
             + "document.getElementById('t-'+k).className=k===id?'on':'';\n"
             + "document.getElementById('s-'+k).className=k===id?'on':'';});\n"
-            + "if(id==='log')loadLogs();}\n"
+            + "if(id==='log')loadLogs();if(id==='lib')loadServers();"
+            + "if(id==='pick')loadPickServers();}\n"
             + "function show(id,text,ok){var e=document.getElementById(id);e.textContent=text;e.className=ok?'ok':'err';}\n"
-            + "function paste(){if(navigator.clipboard&&navigator.clipboard.readText){\n"
-            + "navigator.clipboard.readText().then(function(t){document.getElementById('url').value=t;show('msg','已粘贴',true);})\n"
-            + ".catch(function(){show('msg','浏览器不让读剪贴板，长按输入框手动粘贴',false);});}\n"
-            + "else show('msg','长按输入框手动粘贴',false);}\n"
-            + "function push(){var url=document.getElementById('url').value.trim();\n"
-            + "if(!url){show('msg','链接为空',false);return;}\n"
-            + "var body='url='+encodeURIComponent(url)\n"
-            + "+'&name='+encodeURIComponent(document.getElementById('name').value.trim())\n"
-            + "+'&user='+encodeURIComponent(document.getElementById('user').value.trim())\n"
-            + "+'&pass='+encodeURIComponent(document.getElementById('pass').value);\n"
-            + "show('msg','推送中…',true);\n"
-            + "fetch('/api/push',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})\n"
-            + ".then(function(r){return r.json();}).then(function(j){\n"
-            + "show('msg',j.ok?'已推到电视，开始播放':(j.msg||'失败'),j.ok);})\n"
-            + ".catch(function(e){show('msg','推送失败：'+e,false);});}\n"
+            + "function apkPicked(){var f=document.getElementById('apk').files[0];"
+            + "document.getElementById('apkInfo').textContent=f?"
+            + "(f.name+' · '+(f.size/1048576).toFixed(1)+' MB'):'';}\n"
             + "function upload(){var f=document.getElementById('apk').files[0];\n"
             + "if(!f){show('msg2','先选 APK 文件',false);return;}\n"
-            + "var fd=new FormData();fd.append('file',f);\n"
             + "var xhr=new XMLHttpRequest();var prog=document.getElementById('prog');\n"
             + "prog.style.display='block';prog.value=0;\n"
             + "xhr.upload.onprogress=function(e){if(e.lengthComputable)prog.value=Math.round(e.loaded/e.total*100);};\n"
             + "xhr.onload=function(){prog.style.display='none';\n"
-            + "try{var j=JSON.parse(xhr.responseText);show('msg2',j.ok?(j.msg||'已弹出安装界面'):(j.msg||'失败'),j.ok);}\n"
+            + "try{var j=JSON.parse(xhr.responseText);show('msg2',j.msg||(j.ok?'已弹出安装界面':'失败'),j.ok);}\n"
             + "catch(e){show('msg2','响应异常',false);}};\n"
             + "xhr.onerror=function(){prog.style.display='none';show('msg2','上传失败，检查电视是否在线',false);};\n"
             + "show('msg2','上传中…',true);\n"
-            + "xhr.open('POST','/api/upload');xhr.send(fd);}\n"
+            + "xhr.open('POST','/api/upload?name='+encodeURIComponent(f.name));"
+            + "xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.send(f);}\n"
+            + "function retryInstall(){fetch('/api/upload/retry',{method:'POST'})"
+            + ".then(function(r){return r.json();})"
+            + ".then(function(j){show('msg2',j.msg||(j.ok?'已弹出安装界面':'失败'),j.ok);})"
+            + ".catch(function(e){show('msg2','失败：'+e,false);});}\n"
             + "function loadLogs(){fetch('/api/logs?n=300').then(function(r){return r.text();})\n"
             + ".then(function(t){var e=document.getElementById('logs');e.textContent=t;e.scrollTop=e.scrollHeight;})\n"
             + ".catch(function(){});}\n"
@@ -790,6 +1327,153 @@ public final class PushServer {
             + "if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){alert('日志已复制');});}\n"
             + "else alert('浏览器不支持自动复制，长按日志手动复制');}\n"
             + "function clearLogs(){fetch('/api/logs/clear',{method:'POST'}).then(loadLogs);}\n"
+            + "var _srvMode=0,_editId='',_servers=[];\n"
+            + "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}\n"
+            + "function srvMode(m){_srvMode=m;"
+            + "document.getElementById('srvTabSmb').className=m==0?'btn':'btn ghost';"
+            + "document.getElementById('srvTabDav').className=m==1?'btn':'btn ghost';"
+            + "document.getElementById('srvShareRow').style.display=m==0?'block':'none';"
+            + "document.getElementById('srvHost').placeholder=m==0?'如 192.168.1.2':'如 http://192.168.1.8:8080/dav';}\n"
+            + "function srvData(){return 'mode='+_srvMode"
+            + "+'&name='+encodeURIComponent(document.getElementById('srvName').value.trim())"
+            + "+'&host='+encodeURIComponent(document.getElementById('srvHost').value.trim())"
+            + "+'&share='+encodeURIComponent(document.getElementById('srvShare').value.trim())"
+            + "+'&user='+encodeURIComponent(document.getElementById('srvUser').value.trim())"
+            + "+'&pass='+encodeURIComponent(document.getElementById('srvPass').value);}\n"
+            + "function srvPost(url,body){fetch(url,{method:'POST',"
+            + "headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})"
+            + ".then(function(r){return r.json();}).then(function(j){"
+            + "show('msg3',j.msg||(j.ok?'完成':'失败'),j.ok);"
+            + "if(j.ok){cancelEdit();loadServers();}})"
+            + ".catch(function(e){show('msg3','失败：'+e,false);});}\n"
+            + "function addServer(){if(!document.getElementById('srvHost').value.trim())"
+            + "{show('msg3','请填写地址',false);return;}srvPost('/api/servers/add',srvData());}\n"
+            + "function saveServer(){if(!_editId){show('msg3','先在下面列表点一条服务器的编辑',false);return;}"
+            + "if(!document.getElementById('srvHost').value.trim())"
+            + "{show('msg3','请填写地址',false);return;}"
+            + "srvPost('/api/servers/edit',srvData()+'&id='+encodeURIComponent(_editId));}\n"
+            + "function editServer(i){var s=_servers[i];if(!s)return;_editId=s.id||'';srvMode(s.mode);"
+            + "document.getElementById('srvName').value=s.name||'';"
+            + "document.getElementById('srvHost').value=s.host||'';"
+            + "document.getElementById('srvShare').value=s.share||'';"
+            + "document.getElementById('srvUser').value=s.user||'';"
+            + "document.getElementById('srvPass').value='';"
+            + "document.getElementById('srvPass').placeholder='密码（留空不改）';"
+            + "document.getElementById('srvSave').style.opacity='1';"
+            + "document.getElementById('srvCancel').style.display='block';"
+            + "window.scrollTo(0,0);}\n"
+            + "function deleteServer(i){var s=_servers[i];if(!s)return;"
+            + "if(!confirm('删除服务器 '+(s.name||s.host)+'？'))return;"
+            + "srvPost('/api/servers/delete','id='+encodeURIComponent(s.id||''));}\n"
+            + "function cancelEdit(){_editId='';"
+            + "document.getElementById('srvSave').style.opacity='.45';"
+            + "document.getElementById('srvCancel').style.display='none';"
+            + "document.getElementById('srvPass').placeholder='';"
+            + "['srvName','srvHost','srvShare','srvUser','srvPass']"
+            + ".forEach(function(id){document.getElementById(id).value='';});}\n"
+            + "function loadServers(){fetch('/api/servers').then(function(r){return r.json();})"
+            + ".then(function(list){_servers=list;var h='';"
+            + "if(!list.length)h='<div class=\"tip\">还没有服务器</div>';"
+            + "for(var i=0;i<list.length;i++){var s=list[i];"
+            + "h+='<div style=\"background:#10161d;border-radius:11px;padding:12px;margin-bottom:8px\">'"
+            + "+'<b>'+esc(s.name||s.host)+'</b> <span class=\"tip\">'+(s.mode==0?'SMB':'WebDAV')"
+            + "+' · '+esc(s.host)+(s.share?' / '+esc(s.share):'')"
+            + "+(s.user?' · '+esc(s.user):'')+'</span>'"
+            + "+'<div class=\"row\"><button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"editServer('+i+')\">编辑</button>'"
+            + "+'<button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"deleteServer('+i+')\">删除</button></div></div>';}"
+            + "document.getElementById('srvList').innerHTML=h;})"
+            + ".catch(function(){});}\n"
+            + "var _pickPath='',_pickItems=[];\n"
+            + "var _pickSort=localStorage.getItem('lumoPickSort')||'name';\n"
+            + "function setPickSort(v){_pickSort=v;localStorage.setItem('lumoPickSort',v);renderPick();}\n"
+            + "function fmtDate(ms){if(!ms)return '';var d=new Date(ms);"
+            + "function p(n){return (n<10?'0':'')+n;}"
+            + "return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());}\n"
+            + "function loadPickServers(){fetch('/api/servers').then(function(r){return r.json();})"
+            + ".then(function(list){var sel=document.getElementById('pickSrv');var cur=sel.value;"
+            + "sel.innerHTML=list.map(function(s){return '<option value=\"'+esc(s.id)+'\">'"
+            + "+esc(s.name||s.host)+'（'+(s.mode==0?'SMB':'WebDAV')+'）</option>';}).join('');"
+            + "if(cur)sel.value=cur;"
+            + "if(!list.length){show('msg4','还没有服务器，先在影音页添加',false);return;}"
+            + "loadPick();}).catch(function(e){show('msg4','加载失败：'+e,false);});}\n"
+            + "function pickServer(){_pickPath='';loadPick();}\n"
+            + "function pickUp(){if(!_pickPath)return;"
+            + "var i=_pickPath.lastIndexOf('/');_pickPath=i>0?_pickPath.substring(0,i):'';loadPick();}\n"
+            + "function loadPick(){var id=document.getElementById('pickSrv').value;"
+            + "if(!id)return;show('msg4','加载中…',true);"
+            + "document.getElementById('pickPath').textContent='/'+_pickPath;"
+            + "fetch('/api/browse?id='+encodeURIComponent(id)"
+            + "+'&path='+encodeURIComponent(_pickPath))"
+            + ".then(function(r){return r.json();}).then(function(j){"
+            + "if(!j.ok){show('msg4',j.msg||'连接失败',false);_pickItems=[];renderPick();return;}"
+            + "_pickItems=j.items||[];show('msg4','共 '+_pickItems.length+' 项',true);renderPick();})"
+            + ".catch(function(e){show('msg4','加载失败：'+e,false);});}\n"
+            + "function renderPick(){"
+            + "document.getElementById('sortName').style.opacity=_pickSort=='name'?'1':'.5';"
+            + "document.getElementById('sortDate').style.opacity=_pickSort=='date'?'1':'.5';"
+            + "var arr=_pickItems.map(function(f,i){return {f:f,i:i};});"
+            + "arr.sort(function(a,b){if(a.f.dir!=b.f.dir)return a.f.dir?-1:1;"
+            + "if(_pickSort=='date')return (b.f.mtime||0)-(a.f.mtime||0);"
+            + "return a.f.name.localeCompare(b.f.name,'zh',{numeric:true});});"
+            + "var h='';for(var k=0;k<arr.length;k++){var f=arr[k].f;var i=arr[k].i;"
+            + "var tag=f.dir?'文件夹':(f.video?'影片':'文件');"
+            + "var size=(f.mtime?' · '+fmtDate(f.mtime):'')"
+            + "+(f.dir?'':' · '+(f.size>1073741824?(f.size/1073741824).toFixed(2)+' GB'"
+            + ":(f.size/1048576).toFixed(1)+' MB'));"
+            + "h+='<div style=\"background:#10161d;border-radius:11px;padding:12px;margin-bottom:8px;cursor:pointer\" '"
+            + "+'onclick=\"pickTap('+i+')\"><b>'+esc(f.name)+'</b> '"
+            + "+'<span class=\"tip\">'+tag+size+'</span></div>';}"
+            + "document.getElementById('pickList').innerHTML="
+            + "h||'<div class=\"tip\">没有可显示的项目</div>';}\n"
+            + "function doSearch(){var q=document.getElementById('pickSearch').value.trim();"
+            + "var id=document.getElementById('pickSrv').value;"
+            + "if(!q){loadPick();return;}"
+            + "show('msg4','搜索中…（目录多时要等一会）',true);"
+            + "fetch('/api/search?id='+encodeURIComponent(id)"
+            + "+'&q='+encodeURIComponent(q)+'&path='+encodeURIComponent(_pickPath))"
+            + ".then(function(r){return r.json();}).then(function(j){"
+            + "if(!j.ok){show('msg4',j.msg||'搜索失败',false);return;}"
+            + "_pickItems=j.items||[];"
+            + "show('msg4','找到 '+_pickItems.length+' 项（扫了 '+j.scanned+' 个目录'"
+            + "+(j.truncated?'，结果太多已截断':'')+'），清空搜索框再点搜索回目录',true);"
+            + "renderPick();})"
+            + ".catch(function(e){show('msg4','搜索失败：'+e,false);});}\n"
+            + "function pickTap(i){var f=_pickItems[i];if(!f)return;"
+            + "if(f.dir){_pickPath=f.path;loadPick();return;}"
+            + "if(!f.video){show('msg4','这不是影片文件',false);return;}"
+            + "var id=document.getElementById('pickSrv').value;"
+            + "show('msg4','正在电视上播放：'+f.name,true);"
+            + "fetch('/api/play',{method:'POST',"
+            + "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+            + "body:'id='+encodeURIComponent(id)+'&path='+encodeURIComponent(f.path)"
+            + "+'&name='+encodeURIComponent(f.name)})"
+            + ".then(function(r){return r.json();})"
+            + ".then(function(j){show('msg4',j.msg||(j.ok?'已播放':'失败'),j.ok);})"
+            + ".catch(function(e){show('msg4','失败：'+e,false);});}\n"
+            + "function videoPicked(){var fs=document.getElementById('video').files;"
+            + "var t='';for(var i=0;i<fs.length;i++)t+=fs[i].name+' · '"
+            + "+(fs[i].size/1073741824).toFixed(2)+' GB<br>';"
+            + "document.getElementById('videoInfo').innerHTML=t;}\n"
+            + "function uploadVideos(){var fs=document.getElementById('video').files;"
+            + "if(!fs.length){show('msg5','先选影片文件',false);return;}"
+            + "var i=0;function next(){if(i>=fs.length){"
+            + "show('msg5','全部上传完成',true);return;}"
+            + "var f=fs[i];"
+            + "if(f.size>2*1024*1024*1024){show('msg5',f.name+' 超过 2GB，已跳过',false);i++;next();return;}"
+            + "var xhr=new XMLHttpRequest();var prog=document.getElementById('vprog');"
+            + "prog.style.display='block';prog.value=0;"
+            + "xhr.upload.onprogress=function(e){if(e.lengthComputable)"
+            + "prog.value=Math.round(e.loaded/e.total*100);};"
+            + "xhr.onload=function(){prog.style.display='none';"
+            + "try{var j=JSON.parse(xhr.responseText);"
+            + "show('msg5',j.msg||(j.ok?'已播放':'失败'),j.ok);}catch(e){"
+            + "show('msg5','响应异常',false);}i++;next();};"
+            + "xhr.onerror=function(){prog.style.display='none';"
+            + "show('msg5','上传失败，检查电视是否在线',false);};"
+            + "show('msg5','上传中（'+(i+1)+'/'+fs.length+'）：'+f.name,true);"
+            + "xhr.open('POST','/api/video?name='+encodeURIComponent(f.name));"
+            + "xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.send(f);}"
+            + "next();}\n"
             + "setInterval(function(){if(document.getElementById('s-log').className==='on'\n"
             + "&&document.getElementById('auto').checked)loadLogs();},3000);\n"
             + "</script></body></html>\n"

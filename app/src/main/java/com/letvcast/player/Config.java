@@ -396,7 +396,7 @@ public class Config {
     }
 
     /** 启动时自动连接指定服务器（默认关；目标按稳定 id 存，删目标自动关） */
-    /** 手机后端（推链接/装应用/日志）开关，默认开 */
+    /** 手机后端（选片/推影片/装应用/日志）开关，默认开 */
     public static boolean isBackendEnabled(Context ctx) {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("backend_enabled", true);
     }

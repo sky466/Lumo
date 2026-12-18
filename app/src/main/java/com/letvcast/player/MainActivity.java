@@ -82,6 +82,14 @@ public class MainActivity extends Activity {
     /** 跨进程兜底：距上次自动进入不足这个时间就不再自动进入（防止被回收后重进死循环） */
     private static final long AUTO_CONNECT_COOLDOWN_MS = 20 * 1000L;
 
+    /** 网页后端添加/编辑/删除服务器后，前端列表立刻刷新（与 Flux 影音库一致） */
+    private final BroadcastReceiver serversReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!isFinishing()) refreshServers();
+        }
+    };
+
     private final BroadcastReceiver mountReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -148,6 +156,17 @@ public class MainActivity extends Activity {
                 recreate();
             }
         });
+
+        View backendBar = findViewById(R.id.backend_bar);
+        if (backendBar != null) {
+            backendBar.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showBackendDialog();
+                }
+            });
+        }
+        refreshBackendBar();
 
         migratePrefs();
         refreshServers();
@@ -259,6 +278,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshBackendBar();
         IntentFilter f = new IntentFilter();
         f.addAction(Intent.ACTION_MEDIA_MOUNTED);
         f.addAction(Intent.ACTION_MEDIA_EJECT);
@@ -270,6 +290,18 @@ public class MainActivity extends Activity {
             registerReceiver(mountReceiver, f);
         } catch (Throwable ignored) {
         }
+        try {
+            IntentFilter sf = new IntentFilter(PushServer.ACTION_SERVERS_CHANGED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                // targetSdk 34：Android 13+ 自定义广播必须声明导出标记
+                registerReceiver(serversReceiver, sf, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(serversReceiver, sf);
+            }
+        } catch (Throwable ignored) {
+        }
+        // 后端在后台改过服务器时，回来也刷新一次兜底
+        refreshServers();
         // 插拔 U 盘后可能去别的应用拷贝了文件，回来刷新一下卡片
         refreshVolumes();
         // 从播放器返回：更新「继续观看」的进度
@@ -280,6 +312,10 @@ public class MainActivity extends Activity {
     protected void onPause() {
         try {
             unregisterReceiver(mountReceiver);
+        } catch (Throwable ignored) {
+        }
+        try {
+            unregisterReceiver(serversReceiver);
         } catch (Throwable ignored) {
         }
         super.onPause();
@@ -1397,16 +1433,6 @@ public class MainActivity extends Activity {
         });
         root.addView(smbRow);
 
-        Ui.gap(this, root, 10);
-        final TextView backendRow = Ui.action(this, backendText(), false);
-        backendRow.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showBackendDialog();
-            }
-        });
-        root.addView(backendRow);
-
         // ===== 维护 =====
         root.addView(Ui.section(this, "维护"));
         Ui.gap(this, root, 10);
@@ -1452,22 +1478,29 @@ public class MainActivity extends Activity {
         });
     }
 
-    private String backendText() {
-        return Config.isBackendEnabled(this)
-                ? "手机后端：" + PushServer.url() + "（推链接/装应用/日志）"
-                : "手机后端：已关闭";
+    /** 首页后端卡片：二维码 + 地址（IP 可能变，每次回首页刷新） */
+    private void refreshBackendBar() {
+        try {
+            ImageView qrView = (ImageView) findViewById(R.id.backend_qr);
+            TextView urlView = (TextView) findViewById(R.id.backend_url);
+            if (qrView == null || urlView == null) return;
+            if (!Config.isBackendEnabled(this)) {
+                urlView.setText("后端已关闭，点这里开启");
+                qrView.setImageBitmap(null);
+                return;
+            }
+            String url = PushServer.url();
+            urlView.setText(url);
+            android.graphics.Bitmap bmp = qrBitmap(url);
+            if (bmp != null) qrView.setImageBitmap(bmp);
+        } catch (Throwable t) {
+            LogBus.mark("PUSH", "backend bar fail: " + t);
+        }
     }
 
-    /** 手机后端入口：二维码 + 地址 + 开关 */
-    private void showBackendDialog() {
-        final LinearLayout root = Ui.column(this);
-        root.addView(Ui.title(this, "手机后端"));
-        root.addView(Ui.subtitle(this, "手机扫码或浏览器打开下面地址：推链接播放、上传 APK 安装、看日志"));
-        final Dialog dialog = Ui.dialog(this, root, 0.5);
-
-        final String url = PushServer.url();
+    private static android.graphics.Bitmap qrBitmap(String text) {
         try {
-            QrCode qr = QrCode.encodeText(url, QrCode.Ecc.MEDIUM);
+            QrCode qr = QrCode.encodeText(text, QrCode.Ecc.MEDIUM);
             int scale = 8;
             int border = 2;
             int size = (qr.size + border * 2) * scale;
@@ -1486,14 +1519,28 @@ public class MainActivity extends Activity {
                     }
                 }
             }
+            return bmp;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 手机后端入口：二维码 + 地址 + 开关 */
+    private void showBackendDialog() {
+        final LinearLayout root = Ui.column(this);
+        root.addView(Ui.title(this, "手机后端"));
+        root.addView(Ui.subtitle(this, "手机扫码或浏览器打开下面地址：选片、推影片、装应用、看日志"));
+        final Dialog dialog = Ui.dialog(this, root, 0.5);
+
+        final String url = PushServer.url();
+        android.graphics.Bitmap bmp = qrBitmap(url);
+        if (bmp != null) {
             ImageView iv = new ImageView(this);
             iv.setImageBitmap(bmp);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(220), dp(220));
             lp.gravity = Gravity.CENTER_HORIZONTAL;
             lp.topMargin = dp(14);
             root.addView(iv, lp);
-        } catch (Throwable t) {
-            LogBus.mark("PUSH", "qr fail: " + t);
         }
 
         TextView addr = Ui.subtitle(this, url);
@@ -1723,6 +1770,10 @@ public class MainActivity extends Activity {
                 perms = new String[]{
                         Manifest.permission.READ_MEDIA_VIDEO,
                         Manifest.permission.READ_MEDIA_IMAGES};
+            } else if (Build.VERSION.SDK_INT <= 28) {
+                // 后端上传要写公共 Download，读写一起申请
+                perms = new String[]{Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE};
             } else {
                 perms = new String[]{Manifest.permission.READ_EXTERNAL_STORAGE};
             }
@@ -1734,7 +1785,10 @@ public class MainActivity extends Activity {
                 }
             }
             if (allGranted) return;
-            if (Config.wasStoragePermissionAsked(this)) return;
+            if (Config.wasStoragePermissionAsked(this)
+                    && checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED
+                    && Build.VERSION.SDK_INT > 28) return;
             Config.markStoragePermissionAsked(this);
             requestPermissions(perms, REQ_STORAGE);
         } catch (Throwable ignored) {

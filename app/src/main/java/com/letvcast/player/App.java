@@ -36,7 +36,7 @@ public class App extends Application {
                 ? null : LogBus.getSessionFile().getAbsolutePath());
         installCrashHandler();
         checkPreviousPlaybackCrash();
-        // 手机后端（推链接/装应用/日志），常驻服务 + 开机自启
+        // 手机后端（选片/推影片/装应用/日志），常驻服务 + 开机自启
         BackendService.start(this);
         // SMB 协议偏好（默认自动：先 SMB2/3，老设备退回 SMB1）
         try {

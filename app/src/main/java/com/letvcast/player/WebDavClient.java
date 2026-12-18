@@ -307,7 +307,12 @@ public class WebDavClient {
                 req.append("Accept: */*\r\n");
                 req.append("Accept-Encoding: identity\r\n");
                 req.append("Connection: ").append(sameOrigin ? "keep-alive" : "close").append("\r\n");
-                if (authHeader != null && sameOrigin) {
+                // http→https 同主机升级重定向仍带凭据（NAS 常见 301 升级）
+                boolean authOrigin = sameOrigin || (reqTls && !tls
+                        && reqHost != null && host != null
+                        && reqHost.equalsIgnoreCase(host)
+                        && (reqPort == 443 || reqPort == port));
+                if (authHeader != null && authOrigin) {
                     req.append("Authorization: ").append(authHeader).append("\r\n");
                 }
                 if (headers != null) {
@@ -369,6 +374,15 @@ public class WebDavClient {
      * reusable=true 表示 body 已按帧精确读完且服务器允许 keep-alive。
      */
     private HttpResponse readResponse(InputStream is, String method, int maxBody) throws Exception {
+        HttpResponse r = readResponseOnce(is, method, maxBody);
+        // 1xx 是中间响应，真正的响应还在后面，不许当最终结果（keep-alive 会脱同步）
+        while (r.code >= 100 && r.code < 200 && r.code != 101) {
+            r = readResponseOnce(is, method, maxBody);
+        }
+        return r;
+    }
+
+    private HttpResponse readResponseOnce(InputStream is, String method, int maxBody) throws Exception {
         String statusLine = NetUtil.readLineLimited(is, 65536);
         if (statusLine == null || statusLine.isEmpty()) {
             throw new Exception("服务器无响应");
@@ -659,7 +673,13 @@ public class WebDavClient {
             String href = getChildText(resp, "href");
             if (href == null) continue;
 
-            String decodedHref = safeDecode(href.trim());
+            // 先在编码形态剥 fragment/query，再解码：文件名里的 %23/%3F 不能被截断
+            String rawHref = href.trim();
+            int hash = rawHref.indexOf('#');
+            if (hash >= 0) rawHref = rawHref.substring(0, hash);
+            int qq = rawHref.indexOf('?');
+            if (qq >= 0) rawHref = rawHref.substring(0, qq);
+            String decodedHref = safeDecode(rawHref);
             // 归一化成「相对 pathPrefix 的路径」；.. 逃出根或 href 指向别的
             // 主机的条目直接丢弃，不让服务器把用户带出配置的根目录。
             String relPath = toRelativePath(decodedHref, currentPath);

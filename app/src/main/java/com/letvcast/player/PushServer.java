@@ -49,6 +49,8 @@ public final class PushServer {
     private static final int MAX_HEADER_BYTES = 64 * 1024;
 
     private static volatile boolean running = false;
+    private static volatile int serveGen = 0;
+    private static final Object UPLOAD_LOCK = new Object();
     private static ServerSocket serverSocket;
     private static Context appCtx;
     private static final Semaphore CONN_LIMIT = new Semaphore(6);
@@ -64,10 +66,11 @@ public final class PushServer {
             return;
         }
         running = true;
+        final int gen = ++serveGen;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                serve();
+                serve(gen);
             }
         }, "push-server");
         t.setDaemon(true);
@@ -75,6 +78,7 @@ public final class PushServer {
     }
 
     public static synchronized void stop() {
+        serveGen++;
         running = false;
         if (serverSocket != null) {
             try {
@@ -83,10 +87,6 @@ public final class PushServer {
             }
             serverSocket = null;
         }
-    }
-
-    public static boolean isRunning() {
-        return running && serverSocket != null && !serverSocket.isClosed();
     }
 
     /** 本机局域网地址（优先私网 IPv4） */
@@ -118,7 +118,7 @@ public final class PushServer {
         return "http://" + localIp() + ":" + PORT + "/";
     }
 
-    private static void serve() {
+    private static void serve(final int gen) {
         ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
             serverSocket = new ServerSocket(PORT);
@@ -152,8 +152,9 @@ public final class PushServer {
         } catch (Throwable t) {
             LogBus.mark("PUSH", "backend start fail: " + t);
         } finally {
-            running = false;
-            pool.shutdown();
+            // 快速关→开时旧线程不许杀掉新服务
+            if (gen == serveGen) running = false;
+            pool.shutdownNow();
         }
     }
 
@@ -203,6 +204,22 @@ public final class PushServer {
             }
         }
         long contentLength = parseLong(headers.get("content-length"), 0);
+        if (contentLength < 0) {
+            respond(out, 400, "text/plain; charset=utf-8", "bad content-length");
+            return;
+        }
+        // CSRF 防护：跨站表单 POST 会带外站 Origin，直接拒绝
+        if ("POST".equals(method)) {
+            String origin = headers.get("origin");
+            String host = headers.get("host");
+            if (origin != null && host != null
+                    && !origin.equals("http://" + host)
+                    && !origin.equals("https://" + host)) {
+                respond(out, 403, "application/json; charset=utf-8",
+                        "{\"ok\":false,\"msg\":\"跨站请求已拒绝\"}");
+                return;
+            }
+        }
 
         if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
             respond(out, 200, "text/html; charset=utf-8", PAGE);
@@ -457,8 +474,22 @@ public final class PushServer {
     }
 
     private static String jsonEsc(String s) {
-        return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"")
-                .replace("\n", " ").replace("\r", " ");
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     // ==================== 影音服务器（Flux 影音库后端同款） ====================
@@ -794,6 +825,8 @@ public final class PushServer {
                     ? new WebDavClient(h.host, h.user, h.pass) : null;
             String fileUrl = smb != null ? smb.getFileUrl(playPath)
                     : dav.buildFileUrl(playPath);
+            if (smb != null) smb.close();
+            if (dav != null) dav.close();
             java.util.ArrayList<String> urls = new java.util.ArrayList<>();
             java.util.ArrayList<String> names = new java.util.ArrayList<>();
             java.util.ArrayList<String> subs = new java.util.ArrayList<>();
@@ -862,7 +895,13 @@ public final class PushServer {
 
     // ==================== 推影片播放（最大 2GB） ====================
 
-    private static File receiveVideo(BufferedInputStream in, long total, String name)
+    private static File receiveVideo(BufferedInputStream in, long total, String name) throws IOException {
+        synchronized (UPLOAD_LOCK) {
+            return receiveVideoLocked(in, total, name);
+        }
+    }
+
+    private static File receiveVideoLocked(BufferedInputStream in, long total, String name)
             throws IOException {
         String safe = name.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]", "_");
         if (safe.isEmpty() || safe.startsWith(".")) safe = "video.mp4";
@@ -980,7 +1019,13 @@ public final class PushServer {
     }
 
     /** 原始上传：请求体就是 APK 本体，边收边写盘，校验 PK 头 */
-    private static File receiveRawApk(BufferedInputStream in, long total)
+    private static File receiveRawApk(BufferedInputStream in, long total) throws IOException {
+        synchronized (UPLOAD_LOCK) {
+            return receiveRawApkLocked(in, total);
+        }
+    }
+
+    private static File receiveRawApkLocked(BufferedInputStream in, long total)
             throws IOException {
         File outFile = installFile();
         FileOutputStream fos = new FileOutputStream(outFile);
@@ -1007,7 +1052,7 @@ public final class PushServer {
             }
         }
         LogBus.mark("PUSH", "apk raw received " + written + " bytes pk=" + pk);
-        if (!pk || written < 1000) {
+        if (!pk || written < 1000 || written != total || written > MAX_APK_BYTES) {
             outFile.delete();
             return null;
         }
@@ -1045,7 +1090,13 @@ public final class PushServer {
      * 流式接收 multipart 里的第一个 .apk 文件部分，边收边写盘（不整包入内存）。
      * 用滚动尾巴匹配结束 boundary，文件内容里出现近似字节也不会误切。
      */
-    private static File receiveApk(BufferedInputStream in, String boundary, long total)
+    private static File receiveApk(BufferedInputStream in, String boundary, long total) throws IOException {
+        synchronized (UPLOAD_LOCK) {
+            return receiveApkLocked(in, boundary, total);
+        }
+    }
+
+    private static File receiveApkLocked(BufferedInputStream in, String boundary, long total)
             throws IOException {
         String dash = "--" + boundary;
         // 跳过 preamble，找到第一个 boundary 行
@@ -1414,9 +1465,10 @@ public final class PushServer {
             + "+'<button class=\"btn ghost\" style=\"margin-top:10px;padding:9px\" onclick=\"deleteServer('+i+')\">删除</button></div></div>';}"
             + "document.getElementById('srvList').innerHTML=h;})"
             + ".catch(function(){});}\n"
-            + "var _pickPath='',_pickItems=[],_pickSearching=false;\n"
-            + "var _pickSort=localStorage.getItem('lumoPickSort')||'name';\n"
-            + "function setPickSort(v){_pickSort=v;localStorage.setItem('lumoPickSort',v);renderPick();}\n"
+            + "var _pickPath='',_pickItems=[],_pickSearching=false,_pickStack=[];\n"
+            + "var _pickSort='name';try{_pickSort=localStorage.getItem('lumoPickSort')||'name';}catch(e){}\n"
+            + "var _pickSeq=0;\n"
+            + "function setPickSort(v){_pickSort=v;try{localStorage.setItem('lumoPickSort',v);}catch(e){}renderPick();}\n"
             + "function fmtDate(ms){if(!ms)return '';var d=new Date(ms);"
             + "function p(n){return (n<10?'0':'')+n;}"
             + "return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());}\n"
@@ -1427,9 +1479,15 @@ public final class PushServer {
             + "if(cur)sel.value=cur;"
             + "if(!list.length){show('msg4','还没有服务器，先在影音页添加',false);return;}"
             + "loadPick();}).catch(function(e){show('msg4','加载失败：'+e,false);});}\n"
-            + "function pickServer(){_pickPath='';loadPick();}\n"
+            + "function pickServer(){_pickPath='';_pickStack=[];"
+            + "document.getElementById('pickSearch').value='';loadPick();}\n"
             + "function pickUp(){"
-            + "if(_pickSearching){_pickSearching=false;"
+            + "if(_pickStack.length){var st=_pickStack.pop();_pickPath=st.path;"
+            + "if(st.searching){_pickItems=st.items;_pickSearching=true;"
+            + "document.getElementById('pickSearch').value=st.q;"
+            + "document.getElementById('pickPath').textContent='/'+_pickPath;"
+            + "show('msg4','当前目录找到 '+_pickItems.length+' 项，点上一级回当前目录',true);"
+            + "renderPick();return;}"
             + "document.getElementById('pickSearch').value='';loadPick();return;}"
             + "if(!_pickPath)return;"
             + "var i=_pickPath.lastIndexOf('/');_pickPath=i>0?_pickPath.substring(0,i):'';loadPick();}\n"
@@ -1437,9 +1495,11 @@ public final class PushServer {
             + "var id=document.getElementById('pickSrv').value;"
             + "if(!id)return;show('msg4','加载中…',true);"
             + "document.getElementById('pickPath').textContent='/'+_pickPath;"
+            + "var seq=++_pickSeq;"
             + "fetch('/api/browse?id='+encodeURIComponent(id)"
             + "+'&path='+encodeURIComponent(_pickPath))"
             + ".then(function(r){return r.json();}).then(function(j){"
+            + "if(seq!=_pickSeq)return;"
             + "if(!j.ok){show('msg4',j.msg||'连接失败',false);_pickItems=[];renderPick();return;}"
             + "_pickItems=j.items||[];show('msg4','共 '+_pickItems.length+' 项',true);renderPick();})"
             + ".catch(function(e){show('msg4','加载失败：'+e,false);});}\n"
@@ -1462,18 +1522,25 @@ public final class PushServer {
             + "h||'<div class=\"tip\">没有可显示的项目</div>';}\n"
             + "function doSearch(){var q=document.getElementById('pickSearch').value.trim();"
             + "var id=document.getElementById('pickSrv').value;"
-            + "if(!q){loadPick();return;}"
+            + "if(!q){if(_pickSearching&&_pickStack.length"
+            + "&&!_pickStack[_pickStack.length-1].searching)_pickStack.pop();"
+            + "loadPick();return;}"
             + "show('msg4','搜索中…',true);"
+            + "var seq=++_pickSeq;"
             + "fetch('/api/search?id='+encodeURIComponent(id)"
             + "+'&q='+encodeURIComponent(q)+'&path='+encodeURIComponent(_pickPath))"
             + ".then(function(r){return r.json();}).then(function(j){"
+            + "if(seq!=_pickSeq)return;"
             + "if(!j.ok){show('msg4',j.msg||'搜索失败',false);return;}"
+            + "if(!_pickSearching)_pickStack.push({path:_pickPath,searching:false});"
             + "_pickItems=j.items||[];_pickSearching=true;"
             + "show('msg4','当前目录找到 '+_pickItems.length+' 项，点上一级回当前目录',true);"
             + "renderPick();})"
             + ".catch(function(e){show('msg4','搜索失败：'+e,false);});}\n"
             + "function pickTap(i){var f=_pickItems[i];if(!f)return;"
-            + "if(f.dir){_pickPath=f.path;loadPick();return;}"
+            + "if(f.dir){_pickStack.push({path:_pickPath,searching:_pickSearching,"
+            + "items:_pickItems,q:document.getElementById('pickSearch').value});"
+            + "_pickPath=f.path;loadPick();return;}"
             + "if(!f.video&&!f.image){show('msg4','这不是影片或图片文件',false);return;}"
             + "var id=document.getElementById('pickSrv').value;"
             + "show('msg4',(f.image?'正在电视上看图：':'正在电视上播放：')+f.name,true);"

@@ -377,6 +377,10 @@ public class SmbClient {
 
     /** 列出主机上的共享（共享名留空时用，jcifs 枚举，隐藏 $ 结尾的系统共享） */
     public List<FileItem> listShares() throws Exception {
+        validateHost();
+        if (!smb1Allowed()) {
+            throw new Exception("已设置只用 SMB2，无法枚举共享，请手动填写共享名");
+        }
         String hostPart = host;
         if (hostPart.contains(":") && !hostPart.startsWith("[")) {
             hostPart = "[" + hostPart + "]";
@@ -600,7 +604,18 @@ public class SmbClient {
             }
             return result;
         } catch (Smb2Client.Smb2Exception e) {
-            throw e;   // 协议级错误（认证/权限/路径）不重试
+            // 会话/树连接失效类状态：死会话不许留缓存，重连重试一次
+            if (hadSession && (e.status == 0xC0000203   // USER_SESSION_DELETED
+                    || e.status == 0xC000035C           // NETWORK_SESSION_EXPIRED
+                    || e.status == 0xC00000C9)) {       // NETWORK_NAME_DELETED
+                dropSmb2();
+                T result = op.run(smb2());
+                synchronized (this) {
+                    sessionProven = true;
+                }
+                return result;
+            }
+            throw e;   // 其余协议级错误（认证/权限/路径）不重试
         } catch (IOException io) {
             if (!hadSession) throw io;
             dropSmb2();

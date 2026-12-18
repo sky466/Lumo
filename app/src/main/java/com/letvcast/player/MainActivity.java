@@ -1785,11 +1785,19 @@ public class MainActivity extends Activity {
                 }
             }
             if (allGranted) return;
-            if (Config.wasStoragePermissionAsked(this)
-                    && checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED
-                    && Build.VERSION.SDK_INT > 28) return;
+            // 问过一次就不再每次启动重复弹；写权限单独记账，升级用户能被问到一次
+            boolean readGranted = Build.VERSION.SDK_INT >= 33
+                    || checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean writeMissing = Build.VERSION.SDK_INT <= 28
+                    && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED;
+            if (Config.wasStoragePermissionAsked(this) && readGranted
+                    && (!writeMissing || Config.wasWritePermissionAsked(this))) return;
+            if (Config.wasStoragePermissionAsked(this) && !readGranted
+                    && Build.VERSION.SDK_INT >= 33) return;
             Config.markStoragePermissionAsked(this);
+            if (writeMissing) Config.markWritePermissionAsked(this);
             requestPermissions(perms, REQ_STORAGE);
         } catch (Throwable ignored) {
         }

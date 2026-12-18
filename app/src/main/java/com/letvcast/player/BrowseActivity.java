@@ -3,10 +3,8 @@ package com.letvcast.player;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
-import android.net.Uri;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
@@ -214,6 +212,7 @@ public class BrowseActivity extends Activity {
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
+                if (position < 0 || position >= items.size()) return;
                 FileItem item = items.get(position);
                 BrowseActivity.this.onItemClick(item, position);
             }
@@ -845,6 +844,7 @@ public class BrowseActivity extends Activity {
     }
 
     private static boolean isVideo(String name) {
+        if (name == null) return false;
         String n = name.toLowerCase(java.util.Locale.ROOT);
         return n.endsWith(".mp4") || n.endsWith(".mkv") || n.endsWith(".avi")
                 || n.endsWith(".mov") || n.endsWith(".flv") || n.endsWith(".ts")
@@ -854,6 +854,7 @@ public class BrowseActivity extends Activity {
     }
 
     private static boolean isImage(String name) {
+        if (name == null) return false;
         String n = name.toLowerCase(java.util.Locale.ROOT);
         return n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png")
                 || n.endsWith(".gif") || n.endsWith(".bmp") || n.endsWith(".webp");

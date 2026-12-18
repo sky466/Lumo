@@ -364,7 +364,7 @@ public class ImageActivity extends Activity {
         byte[] data;
         if (mode == 2) {
             // 本地（U 盘 / SD 卡）：直接读文件
-            data = LocalClient.read(path);
+            data = LocalClient.read(path, 32L * 1024 * 1024);
         } else if (mode == 0) {
             // SMB：一次性读入内存（流不支持 mark/reset，decodeStream 会读不完整，
             // 统一 readAll 成 byte[] 最可靠）
@@ -382,7 +382,11 @@ public class ImageActivity extends Activity {
         } else {
             // WebDAV：下载到内存
             WebDavClient client = new WebDavClient(host, user, pass);
-            data = client.download(path);
+            try {
+                data = client.download(path);
+            } finally {
+                try { client.close(); } catch (Throwable ignored) {}
+            }
         }
         if (data == null || data.length == 0) {
             throw new Exception("文件为空或读取失败");

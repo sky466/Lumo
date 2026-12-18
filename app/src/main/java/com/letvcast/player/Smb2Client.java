@@ -111,7 +111,7 @@ public class Smb2Client {
     private InputStream in;
     private OutputStream out;
 
-    private long messageId = 1;
+    private long messageId = 0;   // 协商必须用 0
     private long sessionId;
     private int treeId;
     private int dialect;
@@ -1059,10 +1059,29 @@ public class Smb2Client {
                 byte[] sig = computeSignature(pdu, key);
                 System.arraycopy(sig, 0, pdu, 48, 16);
             }
-            sendFramed(pdu);
+            try {
+                sendFramed(pdu);
+            } catch (IOException e) {
+                closeQuietly();   // 传输层出错流已失步，不许留缓存复用
+                throw e;
+            }
             for (int pending = 0; ; pending++) {
-                byte[] resp = readFramed(maxResp);
+                byte[] resp;
+                try {
+                    resp = readFramed(maxResp);
+                } catch (IOException e) {
+                    closeQuietly();
+                    throw e;
+                }
                 validateResponse(resp, command, reqSessionId, reqMessageId);
+                if (statusOf(resp) == STATUS_PENDING) {
+                    // 中间响应按规范不签名，跳过验签继续等最终响应
+                    if (pending >= 10) {
+                        closeQuietly();
+                        throw new IOException("SMB 服务器持续返回 STATUS_PENDING，连接已断开");
+                    }
+                    continue;
+                }
                 if (sign) {
                     // 已建立签名密钥：响应必须带签名且验证通过，否则整条会话不可信
                     if ((le32(resp, 16) & FLAGS_SIGNED) == 0 || !verifyServerSignature(resp, key)) {
@@ -1078,12 +1097,7 @@ public class Smb2Client {
                         }
                     }
                 }
-                if (statusOf(resp) != STATUS_PENDING) return resp;
-                // STATUS_PENDING 只是中间响应，继续等同一请求的最终响应
-                if (pending >= 10) {
-                    closeQuietly();
-                    throw new IOException("SMB 服务器持续返回 STATUS_PENDING，连接已断开");
-                }
+                return resp;
             }
         }
     }

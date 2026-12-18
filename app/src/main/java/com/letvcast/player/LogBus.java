@@ -63,7 +63,17 @@ public final class LogBus {
     }
 
     public static synchronized void init(Context ctx) {
-        if (sessionFile != null) return;
+        if (sessionFile != null) {
+            // markEnd 后同进程重开：重新打开文件续写，别让文件日志永久停写
+            if (out == null) {
+                try {
+                    out = new FileOutputStream(sessionFile, true);
+                    sessionBytes = sessionFile.length();
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
         try {
             File dir = ctx.getFilesDir();
             sessionFile = new File(dir, FILE_SESSION);

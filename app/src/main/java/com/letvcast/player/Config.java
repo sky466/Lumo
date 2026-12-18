@@ -191,7 +191,7 @@ public class Config {
     }
 
     /** ms<=0 表示清除该文件的续播点；条目封顶 RESUME_MAX，超出淘汰最旧的 */
-    public static void setResumeMs(Context ctx, String url, long ms) {
+    public static synchronized void setResumeMs(Context ctx, String url, long ms) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String key = resumeKey(url);
         List<String> index = new ArrayList<String>();
@@ -269,7 +269,7 @@ public class Config {
                 .putBoolean(KEY_CONTINUE_ENABLED, v).apply();
     }
 
-    public static void recordContinue(Context ctx, ContinueItem it) {
+    public static synchronized void recordContinue(Context ctx, ContinueItem it) {
         if (it == null || it.url == null || it.url.isEmpty()) return;
         try {
             List<ContinueItem> list = getContinue(ctx, CONTINUE_MAX);
@@ -288,7 +288,7 @@ public class Config {
         }
     }
 
-    public static void removeContinue(Context ctx, String url) {
+    public static synchronized void removeContinue(Context ctx, String url) {
         try {
             List<ContinueItem> list = getContinue(ctx, CONTINUE_MAX);
             for (int i = list.size() - 1; i >= 0; i--) {
@@ -435,6 +435,16 @@ public class Config {
                 .getBoolean(KEY_STORAGE_ASKED, false);
     }
 
+    public static boolean wasWritePermissionAsked(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean("write_perm_asked", false);
+    }
+
+    public static void markWritePermissionAsked(Context ctx) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean("write_perm_asked", true).apply();
+    }
+
     public static void markStoragePermissionAsked(Context ctx) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_STORAGE_ASKED, true).apply();
@@ -523,7 +533,7 @@ public class Config {
     }
 
     /** 按稳定 id 替换某条服务器记录（编辑用）；记录已被删返回 false，不复活 */
-    public static boolean updateHistoryById(Context ctx, String id, String name, int mode,
+    public static synchronized boolean updateHistoryById(Context ctx, String id, String name, int mode,
                                             String host, String share, String user, String pass) {
         if (id == null || id.isEmpty()) return false;
         List<HistoryItem> list = getHistory(ctx);
@@ -553,7 +563,7 @@ public class Config {
     }
 
     /** 按稳定 id 删除一条历史/服务器记录；删的正是自动连接目标时一并关掉自动连接 */
-    public static void removeHistoryById(Context ctx, String id) {
+    public static synchronized void removeHistoryById(Context ctx, String id) {
         if (id == null || id.isEmpty()) return;
         List<HistoryItem> list = getHistory(ctx);
         for (int i = list.size() - 1; i >= 0; i--) {
@@ -711,12 +721,12 @@ public class Config {
     /**
      * 连接成功后，把当前配置加入历史（去重，最新的放最前，最多保留 20 条）
      */
-    public static void addHistory(Context ctx, int mode, String host, String share, String user, String pass) {
+    public static synchronized void addHistory(Context ctx, int mode, String host, String share, String user, String pass) {
         addHistory(ctx, "", mode, host, share, user, pass);
     }
 
     /** 加入历史并返回记录 id；同 mode+host+share+user 已存在则复用其 id 并挪到最前 */
-    public static String addHistory(Context ctx, String name, int mode, String host, String share,
+    public static synchronized String addHistory(Context ctx, String name, int mode, String host, String share,
                                     String user, String pass) {
         List<HistoryItem> list = getHistory(ctx);
         String reuseId = "";
@@ -725,6 +735,11 @@ public class Config {
             if (h.mode == mode && eq(h.host, host) && eq(h.share, share)
                     && eq(h.user, user == null ? "" : user)) {
                 reuseId = h.id == null ? "" : h.id;
+                // 重加同一服务器时名称/密码留空不覆盖已存值
+                if ((name == null || name.trim().isEmpty())
+                        && h.name != null && !h.name.isEmpty()) name = h.name;
+                if ((pass == null || pass.isEmpty())
+                        && h.pass != null && !h.pass.isEmpty()) pass = h.pass;
                 list.remove(i);
             }
         }

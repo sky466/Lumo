@@ -3,7 +3,6 @@ package com.letvcast.player;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
-import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
@@ -62,7 +61,6 @@ public class PlayerActivity extends Activity {
     }
 
 
-    private static final String TAG = "PlayerActivity";
 
     /** 一帧都不出、也没报错时，多久后认定「卡死」并换引擎 */
     private static final long WATCHDOG_MS = 20000;
@@ -88,7 +86,6 @@ public class PlayerActivity extends Activity {
      * 所以同一个档位在不同设备上得到的大小本来就不同。
      */
     private static final String[] ASPECT_NAMES = Config.ASPECT_NAMES;
-    private static final String[] SUB_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sup"};
     private static final String[] SUB_POS_NAMES = {"底部", "中间", "顶部"};
 
     /** 一条可选字幕（外挂文件 / 内封轨道 / 关闭） */
@@ -246,12 +243,10 @@ public class PlayerActivity extends Activity {
     private Runnable proxyTimeoutRunnable;
     private Runnable surfaceTimeoutRunnable;
     private int surfaceWaitSeq = 0;
-    private int videoViewAttempt = -1;
     private String sniffedMime;
     private boolean sniffingMime = false;
     private boolean subtitleOn = true;
     private java.util.List<Subtitle.Cue> cues;
-    private String subtitleName = "";
     private volatile boolean subtitleLoading = false;
     private final java.util.concurrent.atomic.AtomicInteger subtitleToken =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -269,7 +264,6 @@ public class PlayerActivity extends Activity {
     private float subtitleSize = 26f;        // sp
     private long subtitleOffsetMs = 0;       // 字幕提前/延后
     private boolean autoNext = true;         // 连播下一集
-    private int audioTrackIndex = -1;
     private String selectedAudioLang = "";
     private int selectedAudioOrdinal = -1;
     // 内封字幕靠 selectTrack + timed-text 回调，能否拿到文本取决于内核/容器；
@@ -286,11 +280,14 @@ public class PlayerActivity extends Activity {
     private long introSkipMs = 0;
     private long outroSkipMs = 0;
     private int autoSwitchCount = 0;
-    private boolean firstShowController = true;
     private final Runnable outroWatcher = new Runnable() {
         @Override
         public void run() {
             if (released.get() || !prepared) return;
+            if (!isPlaying()) {
+                mainHandler.postDelayed(this, 1000);
+                return;
+            }
             long d = dur();
             long p = pos();
             if (outroSkipMs > 0 && d > 0 && outroSkipMs < d - 1000 && p > 5000
@@ -2721,6 +2718,7 @@ public class PlayerActivity extends Activity {
                     in.close();
                 } catch (Exception ignored) {
                 }
+                client.close();
             }
         } else {
             WebDavClient client = new WebDavClient(host2, user, pass);
@@ -3045,7 +3043,6 @@ public class PlayerActivity extends Activity {
                 showToast("当前引擎不支持切换音轨");
                 return;
             }
-            audioTrackIndex = track;
             selectedAudioLang = lang == null ? "" : lang;
             selectedAudioOrdinal = ordinal;
             if (!quiet) showToast("已切换音轨：" + label);
@@ -3135,6 +3132,7 @@ public class PlayerActivity extends Activity {
                 if (token != playToken.get() || released.get() || isFinishing()) return;
                 if (prepared || currentPlayUrl != null) return;
                 LogBus.mark("P", "proxy start timeout");
+                playToken.incrementAndGet();   // 迟到的代理回调作废，防复活/双解码器
                 onEngineError("代理启动超时");
             }
         };
@@ -3343,6 +3341,10 @@ public class PlayerActivity extends Activity {
 
     private void startPlayback(String playUrl) {
         if (released.get() || isFinishing()) return;
+        try {
+            stopPlayers();   // 防旧实例被覆盖泄漏/双出声
+        } catch (Throwable ignored) {
+        }
         // 换片 / 换引擎时把双指缩放归位，别把上一部片的状态带过来
         resetZoom();
         engineAttempts++;
@@ -3506,6 +3508,8 @@ public class PlayerActivity extends Activity {
             startPlayback(url);
         } else {
             pendingUrl = url;
+            // 等 Surface 超时要能再次走 onEngineError 降级，闩锁必须复位
+            engineErrorHandled = false;
             scheduleSurfaceTimeout();
             LogBus.mark("P", "wait surface for engine " + engineName());
         }
@@ -3719,7 +3723,11 @@ public class PlayerActivity extends Activity {
                 LogBus.mark("P", "mp prepared " + player.getVideoWidth() + "x" + player.getVideoHeight()
                         + " dur=" + player.getDuration());
                 onEnginePrepared();
-                player.start();
+                try {
+                    player.start();
+                } catch (Throwable t) {
+                    onEngineError("mp start 失败 " + t);
+                }
             }
         });
         mp.setOnTimedTextListener(new MediaPlayer.OnTimedTextListener() {
@@ -3778,7 +3786,6 @@ public class PlayerActivity extends Activity {
     private void startVideoView(String playUrl) {
         currentPlayUrl = playUrl;
         final int attempt = engineAttempts;
-        videoViewAttempt = attempt;
         try {
             videoView.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
@@ -3789,7 +3796,11 @@ public class PlayerActivity extends Activity {
                     LogBus.mark("P", "VideoView prepared " + videoW + "x" + videoH
                             + " dur=" + mp.getDuration());
                     onEnginePrepared();
-                    mp.start();
+                    try {
+                        mp.start();
+                    } catch (Throwable t) {
+                        onEngineError("VideoView start 失败 " + t);
+                    }
                 }
             });
             videoView.setOnErrorListener(new MediaPlayer.OnErrorListener() {
@@ -3965,7 +3976,6 @@ public class PlayerActivity extends Activity {
         resumePositionMs = 0;
         cues = null;
         subtitleLoading = false;
-        subtitleName = "";
         // v1.49：这几项以前不清，导致第二集起不再自动挂字幕、旧 seek 目标打到新一集、
         // 上一集的引擎失败记账（triedEngines）把这一集可用的引擎也跳掉
         curSubIndex = -1;

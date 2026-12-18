@@ -17,8 +17,8 @@ android {
         applicationId "com.letvcast.player"
         minSdk 18
         targetSdk 34
-        versionCode 162
-        versionName "1.62"
+        versionCode 163
+        versionName "1.63"
 
         ndk {
             // 老电视（乐视 X50 Air 等）都是 ARM 32 位芯片，只保留 armeabi-v7a，

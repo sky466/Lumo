@@ -674,75 +674,48 @@ public final class PushServer {
         }
     }
 
-    /**
-     * 选片搜索：递归搜整个当前服务器，找名字包含关键字的文件/文件夹。
-     * 上限：深度 6、扫 400 个目录、回 200 条、30 秒，防大库把后端拖死。
-     */
+    /** 选片搜索：只搜当前目录这一层，名字包含关键字的文件/文件夹。 */
     private static String searchJson(String id, String q, String root) {
         Config.HistoryItem h = Config.findHistory(appCtx, id);
         if (h == null) return "{\"ok\":false,\"msg\":\"服务器不存在，先在影音页添加\"}";
         String kw = q.trim().toLowerCase(java.util.Locale.ROOT);
         if (kw.isEmpty()) return "{\"ok\":false,\"msg\":\"先输入搜索关键字\"}";
-        long deadline = System.currentTimeMillis() + 30000;
-        java.util.ArrayList<FileItem> hits = new java.util.ArrayList<>();
-        java.util.ArrayDeque<String[]> queue = new java.util.ArrayDeque<>();
-        java.util.HashSet<String> visited = new java.util.HashSet<>();
-        // 搜索整个当前服务器，不限当前目录
-        queue.add(new String[]{"", "0"});
-        int scanned = 0;
-        boolean truncated = false;
-        while (!queue.isEmpty()) {
-            if (hits.size() >= 200 || scanned >= 400
-                    || System.currentTimeMillis() > deadline) {
-                truncated = true;
-                break;
-            }
-            String[] cur = queue.poll();
-            String dir = cur[0];
-            int depth = Integer.parseInt(cur[1]);
-            if (!visited.add(dir)) continue;
-            scanned++;
-            java.util.List<FileItem> items;
-            try {
-                items = listServer(h, dir);
-            } catch (Exception e) {
-                continue;
-            }
-            for (FileItem f : items) {
+        try {
+            java.util.ArrayList<FileItem> hits = new java.util.ArrayList<>();
+            for (FileItem f : listServer(h, root == null ? "" : root)) {
                 if (f.name != null
                         && f.name.toLowerCase(java.util.Locale.ROOT).contains(kw)) {
                     hits.add(f);
-                    if (hits.size() >= 200) break;
-                }
-                if (f.isDirectory && depth < 6) {
-                    queue.add(new String[]{f.path, String.valueOf(depth + 1)});
                 }
             }
-        }
-        java.util.Collections.sort(hits, new java.util.Comparator<FileItem>() {
-            @Override
-            public int compare(FileItem a, FileItem b) {
-                if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
-                return String.valueOf(a.name).compareToIgnoreCase(String.valueOf(b.name));
-            }
-        });
-        StringBuilder sb = new StringBuilder();
-        sb.append("{\"ok\":true,\"scanned\":").append(scanned);
-        sb.append(",\"truncated\":").append(truncated);
-        sb.append(",\"items\":[");
-        for (int i = 0; i < hits.size(); i++) {
-            FileItem f = hits.get(i);
-            if (i > 0) sb.append(',');
-            sb.append("{\"name\":\"").append(jsonEsc(f.name)).append('"');
-            sb.append(",\"path\":\"").append(jsonEsc(f.path)).append('"');
-            sb.append(",\"dir\":").append(f.isDirectory);
-            sb.append(",\"size\":").append(f.size);
-            sb.append(",\"video\":").append(!f.isDirectory && isVideoName(f.name));
+            java.util.Collections.sort(hits, new java.util.Comparator<FileItem>() {
+                @Override
+                public int compare(FileItem a, FileItem b) {
+                    if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+                    return String.valueOf(a.name)
+                            .compareToIgnoreCase(String.valueOf(b.name));
+                }
+            });
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"ok\":true,\"scanned\":1,\"truncated\":false,\"items\":[");
+            for (int i = 0; i < hits.size(); i++) {
+                FileItem f = hits.get(i);
+                if (i > 0) sb.append(',');
+                sb.append("{\"name\":\"").append(jsonEsc(f.name)).append('"');
+                sb.append(",\"path\":\"").append(jsonEsc(f.path)).append('"');
+                sb.append(",\"dir\":").append(f.isDirectory);
+                sb.append(",\"size\":").append(f.size);
+                sb.append(",\"video\":").append(!f.isDirectory && isVideoName(f.name));
                 sb.append(",\"image\":").append(!f.isDirectory && isImageName(f.name));
-            sb.append(",\"mtime\":").append(parseMtime(f.modified));
-            sb.append('}');
+                sb.append(",\"mtime\":").append(parseMtime(f.modified));
+                sb.append('}');
+            }
+            return sb.append("]}").toString();
+        } catch (Exception e) {
+            LogBus.mark("PUSH", "search fail: " + e);
+            return "{\"ok\":false,\"msg\":\""
+                    + jsonEsc(e.getMessage() == null ? "搜索失败" : e.getMessage()) + "\"}";
         }
-        return sb.append("]}").toString();
     }
 
     /** 手机选片播放：与电视前端 BrowseActivity 同一套 intent（播放列表+字幕列表） */
@@ -1313,7 +1286,7 @@ public final class PushServer {
             + "<div class=\"row\"><button class=\"btn ghost\" onclick=\"pickUp()\">上一级</button>\n"
             + "<button class=\"btn ghost\" onclick=\"loadPick()\">刷新</button></div>\n"
             + "<label>当前目录</label><div class=\"tip\" id=\"pickPath\">/</div>\n"
-            + "<label>搜索当前服务器文件</label>"
+            + "<label>搜索当前目录文件</label>"
             + "<div class=\"row\"><input type=\"text\" id=\"pickSearch\" placeholder=\"输入片名关键字\" "
             + "style=\"flex:2\" onkeydown=\"if(event.key=='Enter')doSearch()\">"
             + "<button class=\"btn\" style=\"flex:1\" onclick=\"doSearch()\">搜索</button></div>\n"
@@ -1486,14 +1459,13 @@ public final class PushServer {
             + "function doSearch(){var q=document.getElementById('pickSearch').value.trim();"
             + "var id=document.getElementById('pickSrv').value;"
             + "if(!q){loadPick();return;}"
-            + "show('msg4','搜索中…（目录多时要等一会）',true);"
+            + "show('msg4','搜索中…',true);"
             + "fetch('/api/search?id='+encodeURIComponent(id)"
-            + "+'&q='+encodeURIComponent(q))"
+            + "+'&q='+encodeURIComponent(q)+'&path='+encodeURIComponent(_pickPath))"
             + ".then(function(r){return r.json();}).then(function(j){"
             + "if(!j.ok){show('msg4',j.msg||'搜索失败',false);return;}"
             + "_pickItems=j.items||[];"
-            + "show('msg4','找到 '+_pickItems.length+' 项（扫了 '+j.scanned+' 个目录'"
-            + "+(j.truncated?'，结果太多已截断':'')+'），清空搜索框再点搜索回目录',true);"
+            + "show('msg4','当前目录找到 '+_pickItems.length+' 项，清空搜索框再点搜索回全部',true);"
             + "renderPick();})"
             + ".catch(function(e){show('msg4','搜索失败：'+e,false);});}\n"
             + "function pickTap(i){var f=_pickItems[i];if(!f)return;"
